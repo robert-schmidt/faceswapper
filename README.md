@@ -87,6 +87,7 @@ Keep the "Live Preview" window open while you use it (minimised is fine).
 | --- | --- |
 | MacBook Pro, M2 Max (measured) | about 21 frames per second at 1280 x 720 |
 | Windows or Linux PC, NVIDIA card | not measured yet, see below |
+| PC without a graphics card (cloud test machines, measured) | about 1 frame per second: fine for photos and video files, not for live |
 
 When Live starts, the status line shows what your machine got, for example `Occlusion mask: xseg_2 (5.9 ms per pass)`. If one pass takes under 4 ms, the app adds a second model (`xseg_2 + xseg_3`) for cleaner edges.
 
@@ -102,7 +103,7 @@ When Live starts, the status line shows what your machine got, for example `Occl
 ## What is different from the original
 
 - `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models) and the choice of models by measured speed.
-- `modules/processors/frame/_onnx_enhancer.py`: the face enhancers respect the mask too.
+- `modules/processors/frame/face_enhancer.py` and `_onnx_enhancer.py`: the face enhancers respect the mask too.
 - `modules/ui.py`: the **Occlusion Mask** and **Virtual camera** switches; the swap is held for up to 2 seconds while a hand hides the face from the detector.
 - `modules/onnx_optimize.py`: a model rewrite that makes the mask about four times faster on Apple Silicon.
 - `tests/`: tests for all of the above.
