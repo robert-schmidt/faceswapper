@@ -4,11 +4,12 @@
 
 Real-time face swap for your webcam.
 
-This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds three things:
+This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds four things:
 
 - **Occlusion mask.** When a hand, cup, phone or microphone passes in front of your face, it stays in front. In the original, the swapped face gets painted over it.
 - **Virtual camera.** One switch makes the swapped video show up as a webcam called "OBS Virtual Camera" in Zoom, Meet, Teams, Discord and so on.
-- **Adapts to your computer.** At start it times the mask model on your hardware and adds a second model only if your graphics card is fast enough.
+- **Adapts to your computer.** At start it times the mask model on your hardware and adds a second model only if your graphics card is fast enough. It also prints which hardware really runs the swap, so a graphics card that silently is not being used gets noticed.
+- **Sharper swapped face.** The swapped face is sharpened a little before it is put back, so the eyes look less blurry. Your hands, glasses and background are not touched by it.
 
 > **Use it responsibly.** Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone. You are responsible for what you do with it.
 
@@ -98,11 +99,12 @@ When Live starts, the status line shows what your machine got, for example `Occl
 - **"Virtual camera unavailable"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Virtual camera** off and on.
 - **The face is not swapped while my hand covers it completely**: expected. Whatever part of the face is visible stays swapped, and the rest comes back as soon as it is visible.
 - **Hair hanging over my face gets a face painted on it**: start with a different mask model. Mac: `DLC_OCCLUDER=xseg_1,xseg_2 python run.py --execution-provider coreml`. Windows: run `$env:DLC_OCCLUDER="xseg_1,xseg_2"` first.
-- **Too slow**: turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
+- **Too slow**: first check which hardware is in use. After you click **Live**, the terminal window prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
+- **Eyes or face look blurry**: the swap model draws the face at 128 pixels and the app stretches it over yours, so the closer you sit to the camera, the softer it gets. The app sharpens the swapped face a little by default; start with `DLC_SWAP_SHARPEN=1.5` for more, or `DLC_SWAP_SHARPEN=0` to turn it off (Windows: `$env:DLC_SWAP_SHARPEN="1.5"` first). For really sharp eyes pick **GPEN-256** under **Face Enhancer**; it is heavy (about 80 ms more per frame on the M2 Max), so it suits fast graphics cards.
 
 ## What is different from the original
 
-- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models) and the choice of models by measured speed.
+- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models; the downloaded files are checked against known fingerprints before use) and the choice of models by measured speed; on a Mac and on a plain processor the mask is computed while the swap model runs; the swapped face is sharpened a little; when the swap model loads, the app says which hardware really runs it.
 - `modules/processors/frame/face_enhancer.py` and `_onnx_enhancer.py`: the face enhancers respect the mask too.
 - `modules/ui.py`: the **Occlusion Mask** and **Virtual camera** switches; the swap is held for up to 2 seconds while a hand hides the face from the detector.
 - `modules/onnx_optimize.py`: a model rewrite that makes the mask about four times faster on Apple Silicon.

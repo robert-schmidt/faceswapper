@@ -20,8 +20,10 @@ from modules.utilities import (
 from modules.cluster_analysis import find_closest_centroid
 from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted, gpu_resize
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
+import hashlib
 import os
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 FACE_SWAPPER = None
@@ -310,7 +312,19 @@ def get_face_swapper() -> Any:
                     for p in providers_config
                 ):
                     _init_cuda_graph_session(model_path, FACE_SWAPPER)
-                update_status("Face swapper model loaded successfully.", NAME)
+                # ONNX Runtime quietly falls back to the CPU when the asked-for
+                # backend cannot start (e.g. CUDA libraries missing): say so.
+                session = getattr(FACE_SWAPPER, "session", None)
+                active = session.get_providers() if hasattr(session, "get_providers") else []
+                wanted = [p for p in modules.globals.execution_providers if p != "CPUExecutionProvider"]
+                if active and wanted and set(active) <= {"CPUExecutionProvider"}:
+                    update_status(
+                        f"{wanted[0]} did not start, so the face swap runs on the CPU and will be slow "
+                        "(normal on a PC without a supported graphics card; otherwise see "
+                        "'Too slow' in the README).", NAME)
+                else:
+                    update_status("Face swapper model loaded successfully"
+                                  + (f" ({active[0]})." if active else "."), NAME)
             except Exception as e:
                 update_status(f"Error loading face swapper model: {e}", NAME)
                 FACE_SWAPPER = None
@@ -380,6 +394,15 @@ OCCLUDER_URLS = {
 OCCLUDER_AUTO = ("xseg_2", "xseg_3")
 OCCLUDER_AUTO_BUDGET_MS = 4.0
 OCCLUDER_SIZES = {"xseg_1": 70324286, "xseg_2": 70324286, "xseg_3": 70327709}  # bytes
+# Fingerprints of the files this was developed and tested with. Checked every
+# time a model is loaded, so a swapped or damaged download is never used.
+# ponytail: on Apple Silicon the file that runs is a rewrite of the checked one,
+# cached beside it and not checked itself; rebuild it per start if that matters.
+OCCLUDER_SHA256 = {
+    "xseg_1": "c4d1498b8a03b5fe2a3a5d2ef2a0402ab03bd51edaf5b2d8d5fb764702a97dd3",
+    "xseg_2": "cd9a0879eaf43841d765472cf1f8c330dbf9dcb03da0eace93e95f3bcc399042",
+    "xseg_3": "48ccd7e8541e159a5a754ec9e62df2f12065f7df8f9af842c1750342c6533559",
+}
 OCCLUDER_NAMES = [
     name for name in dict.fromkeys(
         part.strip().lower() for part in os.environ.get("DLC_OCCLUDER", "").split(",")
@@ -399,6 +422,26 @@ OCCLUDER_CONTOUR_FEATHER = 5.0
 # when finding the face contour, so they don't get the wide feather.
 _OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
 _OCCLUDERS: Any = None  # onnxruntime sessions, or False once loading has failed
+# The swap model draws a 128px face that is stretched over the face in the
+# frame, which leaves the eyes soft. A light unsharp mask on the swapped crop
+# brings the edges back and touches only pixels that are pasted, so a hand or
+# glasses in front stay as they are. Strength; DLC_SWAP_SHARPEN=0 turns it off.
+# ponytail: one fixed strength. A face stretched more than about 6x shows the
+# model's dot pattern more; lower this or use a face enhancer there.
+try:
+    SWAP_SHARPEN = min(float(os.environ.get("DLC_SWAP_SHARPEN", "1.0")), 5.0)  # "inf" would paint the face black
+except ValueError:
+    print("DLC_SWAP_SHARPEN is not a number (use 0 to turn it off); using 1.0")
+    SWAP_SHARPEN = 1.0
+# The mask needs only the frame and the alignment, so swap_face starts it here
+# before the swap model runs and the paste collects it. Measured per frame:
+# 40.4 -> 36.8 ms on an M2 Max (CoreML), 810 -> 753 ms on its CPU alone.
+# Only on the backends it was run on. Elsewhere the paste computes the mask as
+# before: DirectML runs one model at a time, and a second thread working beside
+# the CUDA-graph swap is what fails with ORT CUDA 900 (see _run_swap_model).
+# ponytail: add CUDA here once this has been run on an NVIDIA card.
+_OCCLUSION_POOL = ThreadPoolExecutor(thread_name_prefix="occluder")
+_MASK_BESIDE_SWAP = {"CoreMLExecutionProvider", "CPUExecutionProvider"}
 
 
 def _load_occluder(name: str) -> Any:
@@ -409,6 +452,14 @@ def _load_occluder(name: str) -> Any:
     model_path = os.path.join(models_dir, f"{name}.onnx")
     if not os.path.isfile(model_path):  # pre_check downloads it at startup
         raise FileNotFoundError(f"{name}.onnx is not in the models folder")
+    digest = hashlib.sha256()
+    with open(model_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != OCCLUDER_SHA256[name]:
+        # ponytail: not deleted here (it may be the user's own file); they delete it, the next start fetches it.
+        raise ValueError(f"{name}.onnx is not the file this app was tested with. "
+                         "Delete it from the models folder and restart to download it again")
     # A fixed batch size plus the CoreML rewrites keep the whole graph in one
     # CoreML partition on Apple Silicon (a no-op elsewhere).
     model_path = optimize_for_coreml(
@@ -439,13 +490,14 @@ def get_occluders() -> Any:
                     names = OCCLUDER_NAMES or list(OCCLUDER_AUTO[:1])
                     sessions = [_load_occluder(name) for name in names]
                     pass_ms = _occluder_pass_ms(sessions[0])
+                    note = ""
                     if not OCCLUDER_NAMES and pass_ms <= OCCLUDER_AUTO_BUDGET_MS:
                         try:
                             sessions.append(_load_occluder(OCCLUDER_AUTO[1]))
                             names.append(OCCLUDER_AUTO[1])
-                        except Exception:
-                            pass  # the first model alone still gives a mask
-                    status = f"Occlusion mask: {' + '.join(names)} ({pass_ms:.1f} ms per pass)"
+                        except Exception as e:  # the first model alone still gives a mask
+                            note = f". {OCCLUDER_AUTO[1]} not added: {e}"
+                    status = f"Occlusion mask: {' + '.join(names)} ({pass_ms:.1f} ms per pass){note}"
                     if pass_ms > OCCLUDER_SLOW_MS:
                         status += (". That is slow on this hardware: switch Occlusion "
                                    "Mask off for a smoother live preview")
@@ -606,8 +658,11 @@ def _cuda_graph_swap_inference(blob: np.ndarray, latent: np.ndarray) -> np.ndarr
         return cg['io_binding'].get_outputs()[0].numpy()
 
 
-def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray) -> Frame:
+def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, M: np.ndarray,
+                     occlusion: Any = None) -> Frame:
     """Paste bgr_fake back onto target_img via the inverse affine of M.
+
+    ``occlusion``: (alignment, future) of a mask swap_face already started.
 
     Restricts work to the face bbox in output coordinates and warps a
     precomputed feathered alpha template per-frame instead of running a
@@ -646,9 +701,15 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
 
     soft_alpha = _get_soft_alpha(face_h)
     if getattr(modules.globals, "occlusion_mask", False):
-        occlusion = occlusion_alpha(target_img, M, face_h)
-        if occlusion is not None:
-            soft_alpha = cv2.multiply(soft_alpha, occlusion, scale=1.0 / 255.0)
+        if occlusion is not None and np.array_equal(occlusion[0], M):
+            mask = occlusion[1].result()
+        else:
+            mask = occlusion_alpha(target_img, M, face_h)
+        if mask is not None:
+            soft_alpha = cv2.multiply(soft_alpha, mask, scale=1.0 / 255.0)
+    if SWAP_SHARPEN > 0:
+        soft = cv2.GaussianBlur(bgr_fake, (0, 0), face_h / 128.0)
+        bgr_fake = cv2.addWeighted(bgr_fake, 1.0 + SWAP_SHARPEN, soft, -SWAP_SHARPEN, 0)
     bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
     alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (crop_w, crop_h), borderValue=0)
 
@@ -690,12 +751,22 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     if frame.dtype != np.uint8:
         frame = np.clip(frame, 0, 255).astype(np.uint8)
 
+    occlusion = None
     try:
         if not frame.flags['C_CONTIGUOUS']:
             frame = np.ascontiguousarray(frame)
 
+        directml = any("DmlExecutionProvider" in p for p in modules.globals.execution_providers)
+        if (getattr(modules.globals, "occlusion_mask", False) and occlusion_mask_ready()
+                and set(modules.globals.execution_providers) <= _MASK_BESIDE_SWAP):
+            # Start the mask now, on the alignment face_swapper.get() computes
+            # below, so it runs beside the swap model instead of after it.
+            size = face_swapper.input_size[0]
+            aligned = face_align.estimate_norm(target_face.kps, size)
+            occlusion = (aligned, _OCCLUSION_POOL.submit(occlusion_alpha, frame, aligned, size))
+
         # Use paste_back=False and our optimized paste-back
-        if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
+        if directml:
             with modules.globals.dml_lock:
                 bgr_fake, M = face_swapper.get(
                     frame, target_face, source_face, paste_back=False
@@ -705,15 +776,18 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
                 frame, target_face, source_face, paste_back=False
             )
     except Exception as e:
+        if occlusion:
+            occlusion[1].cancel()  # no swap to mask: drop the job if it has not started
         print(f"Error during face swap: {e}")
         return temp_frame
 
     if not isinstance(bgr_fake, np.ndarray):
         return temp_frame
-    return paste_swapped_face(temp_frame, bgr_fake, M, target_face)
+    return paste_swapped_face(temp_frame, bgr_fake, M, target_face, occlusion)
 
 
-def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, target_face: Face) -> Frame:
+def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, target_face: Face,
+                       occlusion: Any = None) -> Frame:
     """Paste the swap model's aligned output back onto ``temp_frame``.
 
     ``M`` is the alignment of ``target_face`` in ``temp_frame``. The mouth
@@ -747,7 +821,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
         _face_size = bgr_fake.shape[0]
         _aimg_dummy = np.empty((_face_size, _face_size, 3), dtype=np.uint8)
 
-        swapped_frame = _fast_paste_back(temp_frame, bgr_fake, _aimg_dummy, M)
+        swapped_frame = _fast_paste_back(temp_frame, bgr_fake, _aimg_dummy, M, occlusion)
 
     except Exception as e:
         print(f"Error during face swap: {e}")

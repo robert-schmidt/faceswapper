@@ -2,16 +2,20 @@
 paste-back gating, and the live preview holding the face through a detector
 miss. No real model is loaded.
 """
+import hashlib
 import os
 import queue
 import sys
+import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import onnx  # noqa: E402
 import onnxruntime  # noqa: E402
@@ -77,6 +81,142 @@ class PasteBackOcclusionTest(unittest.TestCase):
         self.assertTrue((out[40:160, 40:95] == 10).all())    # covered: untouched
         self.assertGreater(int(out[100, 120, 0]), 200)        # visible: swapped
         self.assertGreater(int(plain[100, 80, 0]), 200)       # mask off: swapped
+
+
+class MaskRunsBesideTheSwapTest(unittest.TestCase):
+    def test_swap_face_starts_the_mask_before_the_swap_model_returns(self):
+        from insightface.utils import face_align
+
+        mask = np.full((128, 128), 255, dtype=np.uint8)
+        mask[:, :64] = 0  # left half of the face is covered
+        started, threads, seen, handed = threading.Event(), [], [], []
+
+        def alpha(*args):
+            handed.append(args)
+            threads.append(threading.current_thread().name)
+            started.set()
+            return mask
+
+        class _Swapper:
+            input_size = (128, 128)
+
+            def get(self, _frame, target, _source, paste_back=False):
+                seen.append(started.wait(5))  # the mask is already under way
+                return np.full((128, 128, 3), 250, dtype=np.uint8), face_align.estimate_norm(target.kps, 128)
+
+        # Key points that put the aligned crop at frame[36:164, 36:164].
+        target = SimpleNamespace(kps=np.float32(face_align.arcface_dst + [8 + 36, 36]))
+        source = SimpleNamespace(normed_embedding=np.ones(512, dtype=np.float32))
+        frame = np.full((200, 200, 3), 10, dtype=np.uint8)
+
+        def swap(providers):
+            started.clear()
+            del threads[:], seen[:], handed[:]
+            with patch.object(modules.globals, "occlusion_mask", True), \
+                 patch.object(modules.globals, "execution_providers", providers), \
+                 patch.object(modules.globals, "opacity", 1.0), \
+                 patch.object(modules.globals, "mouth_mask", False), \
+                 patch.object(modules.globals, "poisson_blend", False), \
+                 patch.object(face_swapper, "_OCCLUDERS", [object()]), \
+                 patch.object(face_swapper, "_HAS_TORCH_CUDA", False), \
+                 patch.object(face_swapper, "get_face_swapper", lambda: _Swapper()), \
+                 patch.object(face_swapper, "occlusion_alpha", alpha):
+                return face_swapper.swap_face(source, target, frame)
+
+        out = swap(["CPUExecutionProvider"])
+        self.assertEqual(seen, [True])
+        self.assertEqual(len(threads), 1)                      # once: not again at paste time
+        self.assertTrue(threads[0].startswith("occluder"))
+        self.assertIs(handed[0][0], frame)                     # the frame being swapped,
+        np.testing.assert_array_equal(handed[0][1], face_align.estimate_norm(target.kps, 128))
+        self.assertEqual(handed[0][2], 128)                    # on the swap model's own alignment
+        self.assertTrue((out[40:160, 40:95] == 10).all())      # covered: untouched
+        self.assertGreater(int(out[100, 120, 0]), 200)         # visible: swapped
+
+        # Not run on an NVIDIA card yet: there the mask stays where it was, after the swap.
+        with patch.object(started, "wait", lambda _timeout: started.is_set()):
+            out = swap(["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.assertEqual(seen, [False])
+        self.assertEqual(len(threads), 1)
+        self.assertFalse(threads[0].startswith("occluder"))
+        self.assertTrue((out[40:160, 40:95] == 10).all())
+
+
+class SwapSharpenTest(unittest.TestCase):
+    def test_a_soft_edge_in_the_swapped_face_is_pasted_crisper(self):
+        frame = np.full((200, 200, 3), 10, dtype=np.uint8)
+        fake = np.full((128, 128, 3), 60, dtype=np.uint8)
+        fake[:, 64:] = 200
+        fake = cv2.GaussianBlur(fake, (0, 0), 2.0)        # a soft vertical edge, like an eyelid
+        M = np.float64([[1, 0, -36], [0, 1, -36]])        # aligned crop = frame[36:164, 36:164]
+
+        def steepest_step(strength):
+            with patch.object(modules.globals, "occlusion_mask", False), \
+                 patch.object(face_swapper, "SWAP_SHARPEN", strength):
+                out = face_swapper._fast_paste_back(frame.copy(), fake, fake, M)
+            row = out[100, 70:130, 0].astype(int)
+            return int(np.abs(np.diff(row)).max())
+
+        self.assertGreater(steepest_step(1.0), steepest_step(0.0))
+
+
+class BackendReportTest(unittest.TestCase):
+    def _status_after_load(self, asked, running):
+        said = []
+        swapper = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: running))
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(face_swapper, "models_dir", folder), \
+             patch.object(face_swapper, "FACE_SWAPPER", None), \
+             patch.object(face_swapper, "IS_APPLE_SILICON", False), \
+             patch.object(face_swapper, "_HAS_TORCH_CUDA", False), \
+             patch.object(modules.globals, "execution_providers", asked), \
+             patch.object(face_swapper.insightface.model_zoo, "get_model", lambda *_a, **_kw: swapper), \
+             patch.object(face_swapper, "update_status", lambda text, *_: said.append(text)):
+            open(os.path.join(folder, "inswapper_128.onnx"), "wb").close()
+            self.assertIs(face_swapper.get_face_swapper(), swapper)
+        return said[-1]
+
+    def test_a_backend_that_did_not_start_is_reported(self):
+        text = self._status_after_load(["CUDAExecutionProvider"], ["CPUExecutionProvider"])
+        self.assertIn("CUDAExecutionProvider did not start", text)
+        self.assertIn("CPU", text)
+
+    def test_a_backend_that_started_is_named(self):
+        text = self._status_after_load(["CUDAExecutionProvider"], ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.assertIn("loaded successfully (CUDAExecutionProvider)", text)
+
+    def test_another_graphics_backend_taking_over_is_not_called_the_cpu(self):
+        text = self._status_after_load(["TensorrtExecutionProvider", "CUDAExecutionProvider"],
+                                       ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        self.assertIn("loaded successfully (CUDAExecutionProvider)", text)
+
+    def test_asking_for_the_cpu_is_not_a_warning(self):
+        text = self._status_after_load(["CPUExecutionProvider"], ["CPUExecutionProvider"])
+        self.assertIn("loaded successfully (CPUExecutionProvider)", text)
+
+
+class OccluderFingerprintTest(unittest.TestCase):
+    def test_a_model_with_the_wrong_content_is_never_loaded(self):
+        sessions = []
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(face_swapper, "models_dir", folder), \
+             patch.dict(face_swapper.OCCLUDER_SHA256, {"xseg_2": hashlib.sha256(b"good").hexdigest()}), \
+             patch("modules.onnx_optimize.optimize_for_coreml", lambda path, **_kw: path), \
+             patch("modules.processors.frame._onnx_enhancer.build_provider_config", lambda: []), \
+             patch.object(onnxruntime, "InferenceSession", lambda path, **_kw: sessions.append(path) or path):
+            target = os.path.join(folder, "xseg_2.onnx")
+            with open(target, "wb") as handle:
+                handle.write(b"evil")
+            with self.assertRaises(ValueError):
+                face_swapper._load_occluder("xseg_2")
+            self.assertEqual(sessions, [])            # not even opened as a model
+            self.assertTrue(os.path.exists(target))   # and not deleted: it may be the user's file
+            with open(target, "wb") as handle:
+                handle.write(b"good")
+            self.assertEqual(face_swapper._load_occluder("xseg_2"), target)
+
+    def test_the_pinned_fingerprints_cover_every_model_that_can_be_chosen(self):
+        self.assertEqual(set(face_swapper.OCCLUDER_SHA256), set(face_swapper.OCCLUDER_URLS))
 
 
 class EnhancerOcclusionTest(unittest.TestCase):
