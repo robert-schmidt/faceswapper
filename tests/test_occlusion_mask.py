@@ -213,7 +213,9 @@ class FaceHoldTest(unittest.TestCase):
         self.assertEqual(self._swaps_through_a_miss(occlusion_mask=True, occluders=False), 1)
 
     def test_hold_expires(self):
-        self.assertEqual(self._swaps_through_a_miss(occlusion_mask=True, hold_s=0.0), 1)
+        # Negative, not 0: the Windows monotonic clock ticks every ~16 ms, so
+        # the frames of this test can share one timestamp.
+        self.assertEqual(self._swaps_through_a_miss(occlusion_mask=True, hold_s=-1.0), 1)
 
 
 class VirtualCameraTest(unittest.TestCase):
