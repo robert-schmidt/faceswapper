@@ -218,7 +218,8 @@ def pre_check() -> bool:
     from modules import model_downloader
     for name in OCCLUDER_NAMES or OCCLUDER_AUTO:
         target = os.path.join(models_dir, f"{name}.onnx")
-        if not os.path.isfile(target) and not model_downloader._download(
+        complete = os.path.isfile(target) and os.path.getsize(target) == OCCLUDER_SIZES[name]
+        if not complete and not model_downloader._download(
             f"{name}.onnx", OCCLUDER_URLS[name], target, OCCLUDER_SIZES[name]
         ):
             update_status(
@@ -799,9 +800,11 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
 class AsyncLiveSwapper:
     """Run the swap model off the live preview's processing thread.
 
-    ``swap()`` never waits for the model. It hands the current face crop to a
-    background thread, which only ever works on the newest crop, and pastes
-    the most recent model output using the *current* frame's alignment. The
+    ``swap()`` never waits for the swap model. It hands the current face crop
+    to a background thread, which only ever works on the newest crop, and
+    pastes the most recent model output using the *current* frame's alignment
+    (the occlusion mask, when on, is computed here on the current frame, so
+    it follows a moving hand: one occluder pass per frame). The
     preview runs at detection speed instead of model speed, so it stays
     responsive while the face itself (expression, mouth, eyes) refreshes only
     as fast as the model runs, one inference behind. On slow hardware that lag
