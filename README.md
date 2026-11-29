@@ -1,6 +1,6 @@
-# Deep-Live-Cam: hands stay in front
+# faceswapper
 
-![tests](https://github.com/robert-schmidt/Deep-Live-Cam-Occlusion/actions/workflows/tests.yml/badge.svg)
+![tests](https://github.com/robert-schmidt/faceswapper/actions/workflows/tests.yml/badge.svg)
 
 Real-time face swap for your webcam.
 
@@ -23,8 +23,8 @@ You need [Homebrew](https://brew.sh). Open **Terminal** and paste:
 brew install python@3.14 git ffmpeg
 brew install --cask obs
 
-git clone https://github.com/robert-schmidt/Deep-Live-Cam-Occlusion.git
-cd Deep-Live-Cam-Occlusion
+git clone https://github.com/robert-schmidt/faceswapper.git
+cd faceswapper
 python3.14 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
@@ -42,8 +42,8 @@ One time only, so the virtual camera exists: open **OBS**, click **Start Virtual
 2. Open **PowerShell** and paste:
 
 ```powershell
-git clone https://github.com/robert-schmidt/Deep-Live-Cam-Occlusion.git
-cd Deep-Live-Cam-Occlusion
+git clone https://github.com/robert-schmidt/faceswapper.git
+cd faceswapper
 python -m venv venv
 venv\Scripts\activate
 pip install -r requirements.txt
@@ -56,7 +56,7 @@ pip install -r requirements.txt
 Mac:
 
 ```bash
-cd Deep-Live-Cam-Occlusion
+cd faceswapper
 source venv/bin/activate
 python run.py --execution-provider coreml
 ```
@@ -64,7 +64,7 @@ python run.py --execution-provider coreml
 Windows with an NVIDIA card:
 
 ```powershell
-cd Deep-Live-Cam-Occlusion
+cd faceswapper
 venv\Scripts\activate
 python run.py --execution-provider cuda
 ```
@@ -111,6 +111,15 @@ When Live starts, the status line shows what your machine got, for example `Occl
 - `tests/`: tests for all of the above.
 
 Everything else, including image and video mode, works as in the [original README](https://github.com/hacksider/Deep-Live-Cam#readme).
+
+## Donate
+
+If you find any of my work useful, consider donating:
+
+- SOL: `E8tLUC1RhBpRoF1we4onS5MkmpDQVVRvrqbE6Pyhufon`
+- EVMs: `0x8F06CE722d269567EbaEe6eA4fECE247534587A7`
+- BTC: `bc1q0jcp0e4muy53xlaxhz6pszgp8a9jpj6cmd95qh`
+- XMR: `42dAQ4wvXHSJcT849sstmVMmp5vPWFbL7PdGvv1WGFiUfmnf78AXpVwbg3X4yZ2xc38QsxJrnniMSKMSJkd1STeLGrssaJs`
 
 ## Credits and license
 
