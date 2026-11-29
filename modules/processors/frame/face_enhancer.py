@@ -198,6 +198,15 @@ def _paste_back(
         _enhancer_cache['mask'] = (face_mask_f * 255.0).astype(np.uint8)
         _enhancer_cache['mask_size'] = output_size
 
+    alpha = _enhancer_cache['mask']
+    if getattr(modules.globals, "occlusion_mask", False):
+        # Keep hands/objects in front of the face out of the enhanced paste
+        # too (same mask as the face swapper).
+        from modules.processors.frame.face_swapper import occlusion_alpha
+        occlusion = occlusion_alpha(frame, affine_matrix, output_size)
+        if occlusion is not None:
+            alpha = cv2.multiply(alpha, occlusion, scale=1.0 / 255.0)
+
     # Compute tight bbox from affine corners (avoids full-frame warpAffine scan)
     corners = np.array([[0, 0], [output_size, 0],
                         [output_size, output_size], [0, output_size]],
@@ -226,7 +235,7 @@ def _paste_back(
         borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
     )
     inv_mask_crop = cv2.warpAffine(
-        _enhancer_cache['mask'], inv_crop, (crop_w, crop_h),
+        alpha, inv_crop, (crop_w, crop_h),
         borderMode=cv2.BORDER_CONSTANT, borderValue=0,
     )
 

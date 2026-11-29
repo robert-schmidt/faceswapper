@@ -213,6 +213,19 @@ def pre_check() -> bool:
             NAME,
         )
         return False
+
+    # Occlusion mask models. Optional: a failed download only costs the mask.
+    from modules import model_downloader
+    for name in OCCLUDER_NAMES or OCCLUDER_AUTO:
+        target = os.path.join(models_dir, f"{name}.onnx")
+        if not os.path.isfile(target) and not model_downloader._download(
+            f"{name}.onnx", OCCLUDER_URLS[name], target, OCCLUDER_SIZES[name]
+        ):
+            update_status(
+                f"Could not download {name}.onnx; the occlusion mask stays off "
+                "until it is in the models folder.",
+                NAME,
+            )
     return True
 
 
@@ -343,6 +356,149 @@ def _get_soft_alpha(size: int) -> np.ndarray:
         _paste_cache['soft_alpha'] = mask  # uint8 [0, 255] — blended via cv2 SIMD ops
         _paste_cache['alpha_size'] = size
     return _paste_cache['soft_alpha']
+
+# --- Occlusion mask ---
+# The swap model repaints the whole aligned crop, so anything in front of the
+# face (a hand, a cup, a microphone) gets a face painted over it. A
+# segmentation model marks the crop pixels that are unoccluded face, and that
+# mask gates the paste-back alpha, so occluders keep their original pixels.
+# The models are FaceFusion's ONNX exports of DeepFaceLab XSeg occluders.
+_OCCLUDER_RELEASES = "https://github.com/facefusion/facefusion-assets/releases/download/"
+OCCLUDER_URLS = {
+    "xseg_1": _OCCLUDER_RELEASES + "models-3.1.0/xseg_1.onnx",
+    "xseg_2": _OCCLUDER_RELEASES + "models-3.1.0/xseg_2.onnx",
+    "xseg_3": _OCCLUDER_RELEASES + "models-3.2.0/xseg_3.onnx",
+}
+# Default ("auto"): xseg_2 alone, the cleanest single model on hands, thin
+# objects and glasses in local tests. Where one pass is cheap enough (fast
+# discrete GPUs) xseg_3 is added and a pixel counts as visible face only if
+# both agree (per-pixel minimum): fewer leaks for one extra pass per frame.
+# DLC_OCCLUDER overrides with a comma-separated list, e.g. "xseg_2,xseg_3".
+# xseg_1 is the one that keeps hair across the face, but it drops lenses of
+# glasses, so it is opt-in.
+OCCLUDER_AUTO = ("xseg_2", "xseg_3")
+OCCLUDER_AUTO_BUDGET_MS = 4.0
+OCCLUDER_SIZES = {"xseg_1": 70324286, "xseg_2": 70324286, "xseg_3": 70327709}  # bytes
+OCCLUDER_NAMES = [
+    name for name in dict.fromkeys(
+        part.strip().lower() for part in os.environ.get("DLC_OCCLUDER", "").split(",")
+    )
+    if name in OCCLUDER_URLS
+]
+# Above this a pass costs more than a frame at 30 fps: say so in the status.
+OCCLUDER_SLOW_MS = 30.0
+OCCLUDER_SIZE = 256
+# Feather sigmas in 128px aligned-face pixels, both inwards only: the occluder
+# itself always stays fully original. Tight at every edge, so the face stays
+# swapped right up to a finger or a glasses frame; wide along the face
+# contour, where a hard cut shows as a seam.
+OCCLUDER_EDGE_FEATHER = 1.5
+OCCLUDER_CONTOUR_FEATHER = 5.0
+# Occluders thinner than this kernel (fingers, glasses frames) are closed over
+# when finding the face contour, so they don't get the wide feather.
+_OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+_OCCLUDERS: Any = None  # onnxruntime sessions, or False once loading has failed
+
+
+def _load_occluder(name: str) -> Any:
+    import onnxruntime
+    from modules.onnx_optimize import optimize_for_coreml
+    from modules.processors.frame._onnx_enhancer import build_provider_config
+
+    model_path = os.path.join(models_dir, f"{name}.onnx")
+    if not os.path.isfile(model_path):  # pre_check downloads it at startup
+        raise FileNotFoundError(f"{name}.onnx is not in the models folder")
+    # A fixed batch size plus the CoreML rewrites keep the whole graph in one
+    # CoreML partition on Apple Silicon (a no-op elsewhere).
+    model_path = optimize_for_coreml(
+        model_path, input_shape=(1, OCCLUDER_SIZE, OCCLUDER_SIZE, 3)
+    )
+    return onnxruntime.InferenceSession(model_path, providers=build_provider_config())
+
+
+def _occluder_pass_ms(session: Any) -> float:
+    """Fastest of a few passes on this machine, after warm-up."""
+    blob = np.zeros((1, OCCLUDER_SIZE, OCCLUDER_SIZE, 3), dtype=np.float32)
+    feed = {session.get_inputs()[0].name: blob}
+    times = []
+    for _ in range(8):
+        start = time.perf_counter()
+        session.run(None, feed)
+        times.append(time.perf_counter() - start)
+    return min(times[3:]) * 1000.0
+
+
+def get_occluders() -> Any:
+    global _OCCLUDERS
+    if _OCCLUDERS is None:
+        status = None
+        with THREAD_LOCK:
+            if _OCCLUDERS is None:
+                try:
+                    names = OCCLUDER_NAMES or list(OCCLUDER_AUTO[:1])
+                    sessions = [_load_occluder(name) for name in names]
+                    pass_ms = _occluder_pass_ms(sessions[0])
+                    if not OCCLUDER_NAMES and pass_ms <= OCCLUDER_AUTO_BUDGET_MS:
+                        try:
+                            sessions.append(_load_occluder(OCCLUDER_AUTO[1]))
+                            names.append(OCCLUDER_AUTO[1])
+                        except Exception:
+                            pass  # the first model alone still gives a mask
+                    status = f"Occlusion mask: {' + '.join(names)} ({pass_ms:.1f} ms per pass)"
+                    if pass_ms > OCCLUDER_SLOW_MS:
+                        status += (". That is slow on this hardware: switch Occlusion "
+                                   "Mask off for a smoother live preview")
+                    _OCCLUDERS = sessions
+                except Exception as e:
+                    status = f"Occlusion mask unavailable: {e}"
+                    _OCCLUDERS = False
+        # Outside the lock: the UI's update_status pumps the event loop.
+        if status:
+            update_status(status, NAME)
+    return _OCCLUDERS or None
+
+
+def occlusion_mask_ready() -> bool:
+    """True once the occluder models are loaded. Never triggers a load."""
+    return bool(_OCCLUDERS)
+
+
+def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarray]:
+    """Mask in aligned-face space (``size`` x ``size``, uint8): 255 where the
+    face is visible, 0 where something covers it. None if unavailable.
+
+    ``M`` is the affine that maps ``frame`` to the ``size`` x ``size`` crop.
+    """
+    occluders = get_occluders()
+    if occluders is None:
+        return None
+    # Crop from the frame at the model's own resolution (M rescaled) instead
+    # of resampling the caller's crop: sharper mask edges.
+    crop = cv2.warpAffine(
+        frame, M * (OCCLUDER_SIZE / size), (OCCLUDER_SIZE, OCCLUDER_SIZE),
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    blob = crop[np.newaxis].astype(np.float32) / 255.0  # NHWC, BGR, [0, 1]
+    mask = np.minimum.reduce([
+        occluder.run(None, {occluder.get_inputs()[0].name: blob})[0][0, :, :, 0]
+        for occluder in occluders
+    ])
+    # Feathering is done at 128px whatever the caller's crop size is.
+    mask = cv2.resize(mask, (128, 128), interpolation=cv2.INTER_AREA)
+
+    def feather(m: np.ndarray, sigma: float) -> np.ndarray:
+        # Blur, then stretch [0.5, 1] to [0, 1]: the edge stays where the
+        # model put it and the fade falls on the face side of it.
+        return np.clip(cv2.GaussianBlur(m, (0, 0), sigma) * 2.0 - 1.0, 0.0, 1.0)
+
+    contour = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _OCCLUDER_CLOSE_KERNEL)
+    alpha = np.minimum(feather(mask, OCCLUDER_EDGE_FEATHER),
+                       feather(contour, OCCLUDER_CONTOUR_FEATHER))
+    alpha = (np.minimum(mask, alpha) * 255.0).astype(np.uint8)
+    if size != 128:
+        alpha = cv2.resize(alpha, (size, size), interpolation=cv2.INTER_LINEAR)
+    return alpha
+
 
 # CUDA graph swap session cache
 _cuda_graph_session = {
@@ -488,6 +644,10 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     crop_w, crop_h = x2p - x1p, y2p - y1p
 
     soft_alpha = _get_soft_alpha(face_h)
+    if getattr(modules.globals, "occlusion_mask", False):
+        occlusion = occlusion_alpha(target_img, M, face_h)
+        if occlusion is not None:
+            soft_alpha = cv2.multiply(soft_alpha, occlusion, scale=1.0 / 255.0)
     bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
     alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (crop_w, crop_h), borderValue=0)
 

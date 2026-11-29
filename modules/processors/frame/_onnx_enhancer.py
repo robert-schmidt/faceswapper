@@ -228,6 +228,14 @@ def enhance_face_onnx(
     mask[:, :border] = np.minimum(mask[:, :border], np.linspace(0, 1, border)[np.newaxis, :])
     mask[:, -border:] = np.minimum(mask[:, -border:], np.linspace(1, 0, border)[np.newaxis, :])
 
+    if getattr(modules.globals, "occlusion_mask", False):
+        # Keep hands/objects in front of the face out of the enhanced paste
+        # too (same mask as the face swapper).
+        from modules.processors.frame.face_swapper import occlusion_alpha
+        occlusion = occlusion_alpha(frame, M, input_size)
+        if occlusion is not None:
+            mask *= occlusion.astype(np.float32) / 255.0
+
     h, w = frame.shape[:2]
     warped_enhanced = cv2.warpAffine(
         enhanced, inv_M, (w, h),

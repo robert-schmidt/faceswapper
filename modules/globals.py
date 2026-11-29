@@ -45,6 +45,7 @@ camera_input_combobox: Any | None = None # Placeholder for UI element if needed
 webcam_preview_running: bool = False
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
+virtual_camera: bool = False     # Also send live frames to a system virtual camera (pyvirtualcam)
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)
@@ -68,6 +69,10 @@ mask_feather_ratio: int = 12       # Denominator for feathering calculation (hig
 mask_down_size: float = 0.1        # Expansion factor for lower lip mask (relative)
 mask_size: float = 1.0             # Expansion factor for upper lip mask (relative)
 mouth_mask_size: float = 0.0       # Mouth mask size (0-100; 0=off, 100=mouth to chin)
+
+# Occlusion mask: keep hands/objects that are in front of the face on top of
+# the swap (segmentation model run on the aligned crop, see face_swapper).
+occlusion_mask: bool = True
 
 # --- START: Added for Frame Interpolation ---
 enable_interpolation: bool = True # Toggle temporal smoothing

@@ -413,6 +413,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
              patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
              patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
              patch.object(ui, "update_status", lambda *_: None), \
+             patch.object(modules.globals, "occlusion_mask", False), \
              patch.object(ui, "ASYNC_SWAP_FACE_LOSS_GRACE_S", 0.2):
             # At 10 fps the detector runs on every frame.
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)

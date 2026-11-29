@@ -25,6 +25,10 @@ would otherwise introduce:
    ``[1]`` and squeeze the added axis on the Gather output.
    (Filed upstream as microsoft/onnxruntime#28180.)
 
+5. **ConvTranspose pad decomposition** — the CoreML EP rejects ConvTranspose
+   with unequal pads (TensorFlow SAME deconvolutions, e.g. the XSeg occlusion
+   model). Each becomes an unpadded ConvTranspose + ``Slice``.
+
 All passes are cached on disk with a ``_coreml`` suffix (plus the input shape
 when one is given, e.g. ``_coreml_1x3x320x320``) so the rewrite cost
 is paid only once per model and shape.
@@ -85,6 +89,9 @@ def optimize_for_coreml(model_path: str, input_shape: tuple = None) -> str:
     # Gather op builder rejects rank-0 (scalar) indices; we widen them to [1]
     # + Squeeze so StyleGAN-family models (GFPGAN) stay on ANE.
     if _rewrite_scalar_gather(model):
+        changed = True
+
+    if _decompose_asymmetric_conv_transpose(model):
         changed = True
 
     if not changed:
@@ -536,6 +543,64 @@ def _rewrite_scalar_gather(model) -> bool:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Pass 5: ConvTranspose with unequal pads → unpadded ConvTranspose + Slice
+# ---------------------------------------------------------------------------
+
+def _decompose_asymmetric_conv_transpose(model) -> bool:
+    """Rewrite ConvTranspose with unequal pads as an unpadded one plus a crop.
+
+    ORT's CoreML EP rejects a ConvTranspose unless all four pad values are
+    equal ("all pad values must be the same for CoreML to return consistent
+    results"). TensorFlow exports of stride-2 SAME deconvolutions carry pads
+    like [0, 0, 1, 1], so the XSeg occlusion model splits into a CPU round
+    trip at each of its six decoder stages (~25ms → ~6ms on an M2 Max once
+    fixed). Padding a transposed convolution only crops its output, so an
+    unpadded ConvTranspose followed by a Slice is bit-for-bit identical.
+    """
+    from onnx import numpy_helper, helper
+
+    graph = model.graph
+    new_nodes = []
+    changed = False
+    for node in graph.node:
+        new_nodes.append(node)
+        if node.op_type != "ConvTranspose":
+            continue
+        attrs = {a.name: a for a in node.attribute}
+        pads = attrs.get("pads")
+        if pads is None or len(pads.ints) != 4 or len(set(pads.ints)) == 1:
+            continue
+        # These make the runtime derive the padding itself; leave them alone.
+        if "output_shape" in attrs or "output_padding" in attrs:
+            continue
+        if "auto_pad" in attrs and attrs["auto_pad"].s not in (b"", b"NOTSET"):
+            continue
+
+        top, left, bottom, right = pads.ints
+        pads.ints[:] = [0, 0, 0, 0]
+        out = node.output[0]
+        node.output[0] = f"{out}_unpadded"
+        to_end = np.iinfo(np.int64).max
+        slice_inputs = [node.output[0]]
+        for key, value in (
+            ("starts", [top, left]),
+            ("ends", [-bottom or to_end, -right or to_end]),
+            ("axes", [2, 3]),
+        ):
+            slice_inputs.append(f"{out}_crop_{key}")
+            graph.initializer.append(
+                numpy_helper.from_array(np.array(value, dtype=np.int64), name=slice_inputs[-1])
+            )
+        new_nodes.append(helper.make_node("Slice", slice_inputs, [out]))
+        changed = True
+
+    if changed:
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+    return changed
+
 
 def _preserve_emap_position(model, numpy_helper):
     """Keep the insightface emap (512×512 matrix) as the last initializer."""

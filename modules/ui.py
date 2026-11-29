@@ -227,6 +227,15 @@ WORKER_SHUTDOWN_GRACE_MS = 30000
 # async swap result. A short detector miss keeps it, so the swap resumes at
 # once instead of showing the real face for a whole inference.
 ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
+# With the occlusion mask on, how long the live preview keeps swapping at the
+# last known face position after the detector loses the face. A hand over the
+# face hides it from the detector; without this the swap drops out and the
+# real face shows in whatever the hand leaves uncovered. The mask only lets
+# the swap through where it sees face, so holding over a hand (or over the
+# background, once the person has left) paints nothing.
+# ponytail: fixed hold at a stale position; a face tracker if heads move a lot
+# while covered.
+OCCLUDED_FACE_HOLD_S = 2.0
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
 _LANG: Optional[LanguageManager] = None
@@ -332,6 +341,8 @@ def save_switch_states():
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "live_async_swap": modules.globals.live_async_swap,
+        "occlusion_mask": modules.globals.occlusion_mask,
+        "virtual_camera": modules.globals.virtual_camera,
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
@@ -362,6 +373,8 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.live_async_swap = state.get("live_async_swap", False)
+        modules.globals.occlusion_mask = state.get("occlusion_mask", True)
+        modules.globals.virtual_camera = state.get("virtual_camera", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
         modules.globals.mouth_mask_size = 0.0
@@ -630,25 +643,34 @@ class MainWindow(QMainWindow):
                                  "Fix blue/green color cast from some webcams")
         self.sw_show_fps = make("show_fps", "Show FPS",
                                 "Display frames-per-second counter on the live preview")
+        self.sw_occlusion = make("occlusion_mask", "Occlusion Mask",
+                                 "Keep hands and objects in front of the swapped face")
+        self.sw_virtual_camera = make(
+            "virtual_camera", "Virtual camera",
+            "Also send the live output to the system virtual camera (the "
+            "OBS Virtual Camera device; OBS itself must not be using it), "
+            "so other apps can select it as a webcam.")
 
         # Map faces is special — closes mapper when toggled off.
         self.sw_map_faces = _Switch(_("Map faces"), modules.globals.map_faces,
                                     _("Manually assign which source face maps to which target face"))
         self.sw_map_faces.toggled.connect(self._on_map_faces_toggled)
 
-        # Layout: 2 columns of switches
+        # Layout: 3 columns of switches
         items = [
             self.sw_keep_fps, self.sw_keep_audio,
             self.sw_keep_frames, self.sw_many_faces,
             self.sw_map_faces, self.sw_show_fps,
             self.sw_poisson, self.sw_color_fix,
+            self.sw_occlusion, self.sw_virtual_camera,
         ]
         for i, w in enumerate(items):
-            grid.addWidget(w, i // 2, i % 2)
+            grid.addWidget(w, i // 3, i % 3)
 
         # Face enhancer dropdown
+        enhancer_row = (len(items) + 2) // 3
         enhancer_label = QLabel(_("Face Enhancer:"))
-        grid.addWidget(enhancer_label, len(items) // 2, 0)
+        grid.addWidget(enhancer_label, enhancer_row, 0)
 
         self.cb_enhancer = QComboBox()
         self.cb_enhancer.addItems(["None", "GFPGAN", "GPEN-512", "GPEN-256"])
@@ -662,7 +684,7 @@ class MainWindow(QMainWindow):
         self.cb_enhancer.setCurrentText(initial)
         self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
         self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
-        grid.addWidget(self.cb_enhancer, len(items) // 2, 1)
+        grid.addWidget(self.cb_enhancer, enhancer_row, 1, 1, 2)
 
         return card
 
@@ -1078,9 +1100,11 @@ class MainWindow(QMainWindow):
                 update_status("Please select a source image first")
                 return
             from modules.face_analyser import get_face_analyser
-            from modules.processors.frame.face_swapper import get_face_swapper
+            from modules.processors.frame.face_swapper import get_face_swapper, get_occluders
             get_face_analyser()
             get_face_swapper()
+            if modules.globals.occlusion_mask:
+                get_occluders()
             _open_webcam_preview(camera_index)
         else:
             modules.globals.source_target_map = []
@@ -1200,9 +1224,12 @@ class _ProcessingWorker(QThread):
         self._fps = camera_fps
 
     def run(self) -> None:
+        from modules.processors.frame.face_swapper import occlusion_mask_ready
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
         async_swapper = None
         face_lost_at = None
+        face_seen_at = 0.0
+        virtual_cam = None
         source_image = None
         last_source_path = None
         reported_source_error = None
@@ -1264,7 +1291,16 @@ class _ProcessingWorker(QThread):
                         cached_target_face = None
                         cached_many_faces = detect_many_faces_fast(temp_frame)
                     else:
-                        cached_target_face = detect_one_face_fast(temp_frame)
+                        detected_face = detect_one_face_fast(temp_frame)
+                        if detected_face is not None:
+                            cached_target_face = detected_face
+                            face_seen_at = time.monotonic()
+                        elif (
+                            not modules.globals.occlusion_mask
+                            or not occlusion_mask_ready()
+                            or time.monotonic() - face_seen_at > OCCLUDED_FACE_HOLD_S
+                        ):
+                            cached_target_face = None
                         cached_many_faces = None
 
                 cached_faces = None
@@ -1364,6 +1400,30 @@ class _ProcessingWorker(QThread):
                 frame_count = 0
                 prev_time = current_time
 
+            # Virtual camera output, before the FPS overlay is drawn. None =
+            # not opened yet, False = failed this session (reported once).
+            if modules.globals.virtual_camera and virtual_cam is not False:
+                try:
+                    if virtual_cam is None:
+                        import pyvirtualcam
+                        virtual_cam = pyvirtualcam.Camera(
+                            width=temp_frame.shape[1], height=temp_frame.shape[0],
+                            fps=round(self._fps) or 30,
+                            fmt=pyvirtualcam.PixelFormat.BGR,
+                        )
+                        update_status(f"Virtual camera on: {virtual_cam.device}")
+                    virtual_cam.send(np.ascontiguousarray(temp_frame))
+                except Exception as e:
+                    update_status(f"Virtual camera unavailable: {e}")
+                    if virtual_cam:
+                        virtual_cam.close()
+                    virtual_cam = False
+            elif not modules.globals.virtual_camera:
+                # Also clears a failed state, so switching back on retries.
+                if virtual_cam:
+                    virtual_cam.close()
+                virtual_cam = None
+
             if modules.globals.show_fps:
                 cv2.putText(
                     temp_frame, f"FPS: {fps:.1f}", (10, 30),
@@ -1384,6 +1444,8 @@ class _ProcessingWorker(QThread):
 
         if async_swapper is not None:
             async_swapper.close()
+        if virtual_cam:
+            virtual_cam.close()
 
 
 class WebcamPreviewWindow(QWidget):
