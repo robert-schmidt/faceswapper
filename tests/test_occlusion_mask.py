@@ -174,7 +174,7 @@ class BackendReportTest(unittest.TestCase):
              patch.object(face_swapper, "update_status", lambda text, *_: said.append(text)):
             open(os.path.join(folder, "inswapper_128.onnx"), "wb").close()
             self.assertIs(face_swapper.get_face_swapper(), swapper)
-        return said[-1]
+        return said[-2]  # the last line names the swap model
 
     def test_a_backend_that_did_not_start_is_reported(self):
         text = self._status_after_load(["CUDAExecutionProvider"], ["CPUExecutionProvider"])

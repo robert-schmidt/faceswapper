@@ -229,6 +229,15 @@ def pre_check() -> bool:
                 "until it is in the models folder.",
                 NAME,
             )
+    name = SWAPPER_NAME or SWAPPER_AUTO
+    if name in SWAPPER_256:
+        release, size, _ = SWAPPER_256[name]
+        target = os.path.join(models_dir, f"{name}.onnx")
+        complete = os.path.isfile(target) and os.path.getsize(target) == size
+        if not complete and not model_downloader._download(
+            f"{name}.onnx", _FACEFUSION_RELEASES + f"{release}/{name}.onnx", target, size
+        ):
+            update_status(f"Could not download {name}.onnx; using inswapper_128.", NAME)
     return True
 
 
@@ -250,6 +259,7 @@ def pre_start() -> bool:
 
 def get_face_swapper() -> Any:
     global FACE_SWAPPER
+    said = []  # shown after the lock: the UI's update_status pumps the event loop
 
     with THREAD_LOCK:
         if FACE_SWAPPER is None:
@@ -301,7 +311,7 @@ def get_face_swapper() -> Any:
                         providers_config.append(OPENVINO_PROVIDER_CONFIG)
                     else:
                         providers_config.append(p)
-                FACE_SWAPPER = insightface.model_zoo.get_model(
+                swapper = insightface.model_zoo.get_model(
                     model_path,
                     providers=providers_config,
                 )
@@ -311,25 +321,127 @@ def get_face_swapper() -> Any:
                     (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
                     for p in providers_config
                 ):
-                    _init_cuda_graph_session(model_path, FACE_SWAPPER)
+                    _init_cuda_graph_session(model_path, swapper)
                 # ONNX Runtime quietly falls back to the CPU when the asked-for
                 # backend cannot start (e.g. CUDA libraries missing): say so.
-                session = getattr(FACE_SWAPPER, "session", None)
+                session = getattr(swapper, "session", None)
                 active = session.get_providers() if hasattr(session, "get_providers") else []
                 wanted = [p for p in modules.globals.execution_providers if p != "CPUExecutionProvider"]
                 if active and wanted and set(active) <= {"CPUExecutionProvider"}:
-                    update_status(
+                    said.append(
                         f"{wanted[0]} did not start, so the face swap runs on the CPU and will be slow "
                         "(normal on a PC without a supported graphics card; otherwise see "
-                        "'Too slow' in the README).", NAME)
+                        "'Too slow' in the README).")
                 else:
-                    update_status("Face swapper model loaded successfully"
-                                  + (f" ({active[0]})." if active else "."), NAME)
+                    said.append("Face swapper model loaded successfully"
+                                + (f" ({active[0]})." if active else "."))
             except Exception as e:
                 update_status(f"Error loading face swapper model: {e}", NAME)
-                FACE_SWAPPER = None
                 return None
+            # ponytail: inswapper always loads first as the fallback, even when DLC_SWAPPER
+            # names another model; load only that one if start time matters.
+            FACE_SWAPPER, note = _prefer_256(swapper)
+            said.append(note)
+            if FACE_SWAPPER is not swapper:  # free inswapper's CUDA graph copy
+                _cuda_graph_session.update(session=None, io_binding=None, ort_input=None,
+                                           ort_latent=None, recorded=False)
+    for text in said:
+        update_status(text, NAME)
     return FACE_SWAPPER
+
+
+class _Swapper256:
+    """A 256-px FaceFusion swap model behind INSwapper's get() interface."""
+
+    input_size = (256, 256)
+
+    def __init__(self, name: str, session: Any):
+        self.name, self.session = name, session
+        self.hyper = name.startswith("hyperswap")
+
+    def swap_aligned(self, source_face: Face, aimg: np.ndarray) -> np.ndarray:
+        # As FaceFusion feeds them: RGB; HyperSwap in [-1, 1] with the
+        # normalised embedding, AlphaFace in [0, 1] with the raw one.
+        x = aimg[:, :, ::-1].astype(np.float32) / 255.0
+        if self.hyper:
+            x = x * 2.0 - 1.0
+        embedding = source_face.normed_embedding if self.hyper else source_face.embedding
+        out = self.session.run(["output"], {
+            "source": embedding.reshape(1, -1).astype(np.float32),
+            "target": np.ascontiguousarray(x.transpose(2, 0, 1)[None]),
+        })[0][0].transpose(1, 2, 0)
+        if self.hyper:
+            out = out * 0.5 + 0.5
+        return np.ascontiguousarray((out.clip(0, 1)[:, :, ::-1] * 255).round().astype(np.uint8))
+
+    def get(self, img: Frame, target_face: Face, source_face: Face, paste_back: bool = False):
+        aimg, M = face_align.norm_crop2(img, target_face.kps, self.input_size[0])
+        return self.swap_aligned(source_face, aimg), M
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _session_pass_ms(session: Any) -> float:
+    """Best time of one pass on dummy inputs of the model's own shapes."""
+    feed = {
+        i.name: np.random.rand(*[d if isinstance(d, int) else 1 for d in i.shape]).astype(
+            np.float16 if "float16" in i.type else np.float32)
+        for i in session.get_inputs()
+    }
+    times = []
+    for _ in range(6):
+        start = time.perf_counter()
+        session.run(None, feed)
+        times.append(time.perf_counter() - start)
+    return min(times[2:]) * 1000.0
+
+
+def _load_swapper_256(name: str) -> Any:
+    import onnxruntime
+    from modules.processors.frame._onnx_enhancer import build_provider_config
+
+    model_path = os.path.join(models_dir, f"{name}.onnx")
+    if not os.path.isfile(model_path):
+        return None  # pre_check already said the download failed
+    if _sha256(model_path) != SWAPPER_256[name][2]:
+        raise ValueError(f"{name}.onnx is not the file this app was tested with. "
+                         "Delete it from the models folder and restart to download it again")
+    providers = [
+        # The Neural Engine runs HyperSwap about 5x slower than the GPU
+        # (167 vs 33 ms per pass on an M2 Max), so keep CoreML on the GPU.
+        (p[0], {**p[1], "MLComputeUnits": "CPUAndGPU"})
+        if isinstance(p, tuple) and p[0] == "CoreMLExecutionProvider" else p
+        for p in build_provider_config()
+    ]
+    return _Swapper256(name, onnxruntime.InferenceSession(model_path, providers=providers))
+
+
+def _prefer_256(inswapper: Any) -> tuple:
+    """(model, status line): the 256-px model when asked for, or when it is not clearly slower here."""
+    name = SWAPPER_NAME or SWAPPER_AUTO
+    if name not in SWAPPER_256:
+        return inswapper, "Face swap model: inswapper_128 (DLC_SWAPPER)."
+    try:
+        candidate = _load_swapper_256(name)
+        if candidate is None:
+            return inswapper, f"Face swap model: inswapper_128 ({name}.onnx is not in the models folder)."
+        ms = _session_pass_ms(candidate.session)
+        where = candidate.session.get_providers()[0]
+        if SWAPPER_NAME:
+            return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass)."
+        base = _session_pass_ms(inswapper.session)
+        # ponytail: one timing at start; a fixed 1.25x / 10 ms rule, not a frame budget.
+        if ms <= max(1.25 * base, 10.0):
+            return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass; inswapper_128 {base:.0f} ms)."
+        return inswapper, f"Face swap model: inswapper_128 ({base:.0f} ms per pass; {name} took {ms:.0f} ms)."
+    except Exception as e:
+        return inswapper, f"Face swap model: inswapper_128 ({name} not used: {e})."
 
 
 _HAS_TORCH_CUDA = False
@@ -367,7 +479,7 @@ def _get_soft_alpha(size: int) -> np.ndarray:
         axes = (int(size * 0.44), int(size * 0.44))
         mask = np.zeros((size, size), dtype=np.uint8)
         cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
-        mask = cv2.GaussianBlur(mask, (31, 31), 12)
+        mask = cv2.GaussianBlur(mask, ((31 * size // 128) | 1,) * 2, 12 * size / 128)
         _paste_cache['soft_alpha'] = mask  # uint8 [0, 255] — blended via cv2 SIMD ops
         _paste_cache['alpha_size'] = size
     return _paste_cache['soft_alpha']
@@ -378,11 +490,26 @@ def _get_soft_alpha(size: int) -> np.ndarray:
 # segmentation model marks the crop pixels that are unoccluded face, and that
 # mask gates the paste-back alpha, so occluders keep their original pixels.
 # The models are FaceFusion's ONNX exports of DeepFaceLab XSeg occluders.
-_OCCLUDER_RELEASES = "https://github.com/facefusion/facefusion-assets/releases/download/"
+_FACEFUSION_RELEASES = "https://github.com/facefusion/facefusion-assets/releases/download/"
+# Swap models that draw the face at 256 px instead of inswapper's 128, so eyes
+# and skin stay sharp on close faces: name -> (release, bytes, SHA-256).
+SWAPPER_256 = {
+    "hyperswap_1a_256": ("models-3.3.0", 402742682, "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add"),
+    "hyperswap_1b_256": ("models-3.3.0", 402742682, "5124031789c42f71b9558fb71954ef7aedb6da7ed9fac79293e23c61a792a73e"),
+    "alphaface_256": ("models-3.9.0", 555624110, "efcca3ffa1c28b75a007f689b39f7d4716c02810e7fa72d892e175f0b058a2e2"),
+}
+# Default: HyperSwap 1a (FaceFusion's own default) unless it is clearly slower
+# than inswapper_128 on this machine. DLC_SWAPPER names one model instead.
+SWAPPER_AUTO = "hyperswap_1a_256"
+SWAPPER_NAME = os.environ.get("DLC_SWAPPER", "").strip().lower()
+if SWAPPER_NAME and SWAPPER_NAME not in SWAPPER_256 and SWAPPER_NAME != "inswapper_128":
+    print(f"DLC_SWAPPER={SWAPPER_NAME} is not a known swap model; choosing automatically")
+    SWAPPER_NAME = ""
+
 OCCLUDER_URLS = {
-    "xseg_1": _OCCLUDER_RELEASES + "models-3.1.0/xseg_1.onnx",
-    "xseg_2": _OCCLUDER_RELEASES + "models-3.1.0/xseg_2.onnx",
-    "xseg_3": _OCCLUDER_RELEASES + "models-3.2.0/xseg_3.onnx",
+    "xseg_1": _FACEFUSION_RELEASES + "models-3.1.0/xseg_1.onnx",
+    "xseg_2": _FACEFUSION_RELEASES + "models-3.1.0/xseg_2.onnx",
+    "xseg_3": _FACEFUSION_RELEASES + "models-3.2.0/xseg_3.onnx",
 }
 # Default ("auto"): xseg_2 alone, the cleanest single model on hands, thin
 # objects and glasses in local tests. Where one pass is cheap enough (fast
@@ -422,7 +549,7 @@ OCCLUDER_CONTOUR_FEATHER = 5.0
 # when finding the face contour, so they don't get the wide feather.
 _OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
 _OCCLUDERS: Any = None  # onnxruntime sessions, or False once loading has failed
-# The swap model draws a 128px face that is stretched over the face in the
+# inswapper_128 draws a 128px face that is stretched over the face in the
 # frame, which leaves the eyes soft. A light unsharp mask on the swapped crop
 # brings the edges back and touches only pixels that are pasted, so a hand or
 # glasses in front stay as they are. Strength; DLC_SWAP_SHARPEN=0 turns it off.
@@ -452,11 +579,7 @@ def _load_occluder(name: str) -> Any:
     model_path = os.path.join(models_dir, f"{name}.onnx")
     if not os.path.isfile(model_path):  # pre_check downloads it at startup
         raise FileNotFoundError(f"{name}.onnx is not in the models folder")
-    digest = hashlib.sha256()
-    with open(model_path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != OCCLUDER_SHA256[name]:
+    if _sha256(model_path) != OCCLUDER_SHA256[name]:
         # ponytail: not deleted here (it may be the user's own file); they delete it, the next start fetches it.
         raise ValueError(f"{name}.onnx is not the file this app was tested with. "
                          "Delete it from the models folder and restart to download it again")
@@ -707,7 +830,7 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
             mask = occlusion_alpha(target_img, M, face_h)
         if mask is not None:
             soft_alpha = cv2.multiply(soft_alpha, mask, scale=1.0 / 255.0)
-    if SWAP_SHARPEN > 0:
+    if SWAP_SHARPEN > 0 and face_h <= 128:  # the 256-px models are sharp already
         soft = cv2.GaussianBlur(bgr_fake, (0, 0), face_h / 128.0)
         bgr_fake = cv2.addWeighted(bgr_fake, 1.0 + SWAP_SHARPEN, soft, -SWAP_SHARPEN, 0)
     bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
@@ -1022,6 +1145,11 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
     Mirrors insightface 0.7.3's aligned-face path (blob, emap projection,
     session.run); keep this in step if the pinned insightface version changes.
     """
+    if isinstance(face_swapper, _Swapper256):
+        if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
+            with modules.globals.dml_lock:
+                return face_swapper.swap_aligned(source_face, aimg)
+        return face_swapper.swap_aligned(source_face, aimg)
     blob = cv2.dnn.blobFromImage(
         aimg,
         1.0 / face_swapper.input_std,

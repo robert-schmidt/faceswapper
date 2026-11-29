@@ -1,4 +1,4 @@
-"""End-to-end check with the real models (first run downloads about 1 GB).
+"""End-to-end check with the real models (first run downloads about 1.5 GB).
 
 Swaps a face that has an object over the mouth and checks that the occlusion
 mask leaves the object alone while the rest of the face is still swapped.
@@ -67,7 +67,9 @@ for mask_on in (False, True):
     results[mask_on] = (bar, eyes)
     print(f"occlusion mask {'on ' if mask_on else 'off'}: {ms:6.1f} ms per swap | change on the bar {bar:5.1f} | change around the eyes {eyes:5.1f}")
 
-assert results[False][0] > 4.0, "without the mask the swap should paint over the bar"
+# inswapper_128 paints about 12 levels over the bar; HyperSwap, trained with a
+# mask loss, keeps much of it by itself (about 4), so the bar is checked at 2.
+assert results[False][0] > 2.0, "without the mask the swap should paint over the bar"
 assert results[True][0] < 1.5, "with the mask the bar must keep its own pixels"
 assert results[True][1] > 2.0, "with the mask the visible face must still be swapped"
 print("OK")

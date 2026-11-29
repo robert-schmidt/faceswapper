@@ -9,7 +9,7 @@ This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksi
 - **Occlusion mask.** When a hand, cup, phone or microphone passes in front of your face, it stays in front. In the original, the swapped face gets painted over it.
 - **Virtual camera.** One switch makes the swapped video show up as a webcam called "OBS Virtual Camera" in Zoom, Meet, Teams, Discord and so on.
 - **Adapts to your computer.** At start it times the mask model on your hardware and adds a second model only if your graphics card is fast enough. It also prints which hardware really runs the swap, so a graphics card that silently is not being used gets noticed.
-- **Sharper swapped face.** The swapped face is sharpened a little before it is put back, so the eyes look less blurry. Your hands, glasses and background are not touched by it.
+- **Sharper face.** It uses HyperSwap, a newer swap model that draws the face at 256 pixels instead of 128, whenever it runs about as fast as the original model on your computer (it does on an M2 Max: 32 against 30 ms). Eyes and skin stay sharp, even close to the camera.
 
 > **Use it responsibly.** Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone. You are responsible for what you do with it.
 
@@ -71,7 +71,7 @@ python run.py --execution-provider cuda
 
 No NVIDIA card: `python run.py` (works, but slowly).
 
-The first start downloads the models, about 1 GB. Wait for the window to appear.
+The first start downloads the models, about 1.5 GB. Wait for the window to appear.
 
 ## 3. Use it as your webcam
 
@@ -100,11 +100,11 @@ When Live starts, the status line shows what your machine got, for example `Occl
 - **The face is not swapped while my hand covers it completely**: expected. Whatever part of the face is visible stays swapped, and the rest comes back as soon as it is visible.
 - **Hair hanging over my face gets a face painted on it**: start with a different mask model. Mac: `DLC_OCCLUDER=xseg_1,xseg_2 python run.py --execution-provider coreml`. Windows: run `$env:DLC_OCCLUDER="xseg_1,xseg_2"` first.
 - **Too slow**: first check which hardware is in use. After you click **Live**, the terminal window prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
-- **Eyes or face look blurry**: the swap model draws the face at 128 pixels and the app stretches it over yours, so the closer you sit to the camera, the softer it gets. The app sharpens the swapped face a little by default; start with `DLC_SWAP_SHARPEN=1.5` for more, or `DLC_SWAP_SHARPEN=0` to turn it off (Windows: `$env:DLC_SWAP_SHARPEN="1.5"` first). For really sharp eyes pick **GPEN-256** under **Face Enhancer**; it is heavy (about 80 ms more per frame on the M2 Max), so it suits fast graphics cards.
+- **Eyes or face look blurry**: after you click **Live**, the terminal prints which swap model runs, for example `Face swap model: hyperswap_1a_256 on CoreMLExecutionProvider (32 ms per pass; inswapper_128 30 ms)`. `hyperswap_1a_256` draws the face at 256 pixels. `inswapper_128` draws it at 128 and the app stretches it over yours, so the closer you sit, the softer it gets; the app then sharpens it a little (`DLC_SWAP_SHARPEN=1.5` for more, `0` for none). To pick a model yourself start with `DLC_SWAPPER=hyperswap_1a_256`, `hyperswap_1b_256`, `alphaface_256` or `inswapper_128` (Windows: `$env:DLC_SWAPPER="hyperswap_1a_256"` first). AlphaFace gave the most natural close-ups in our tests but is about 6 times slower (197 ms per face on the M2 Max), so it suits fast graphics cards. For really sharp eyes on the old model, pick **GPEN-256** under **Face Enhancer** (about 80 ms more per frame on the M2 Max).
 
 ## What is different from the original
 
-- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models; the downloaded files are checked against known fingerprints before use) and the choice of models by measured speed; on a Mac and on a plain processor the mask is computed while the swap model runs; the swapped face is sharpened a little; when the swap model loads, the app says which hardware really runs it.
+- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models; the downloaded files are checked against known fingerprints before use) and the choice of models by measured speed; on a Mac and on a plain processor the mask is computed while the swap model runs; the 256-pixel swap models (HyperSwap, AlphaFace) and the timed choice between them and inswapper_128; the 128-pixel face is sharpened a little; when the swap model loads, the app says which hardware really runs it.
 - `modules/processors/frame/face_enhancer.py` and `_onnx_enhancer.py`: the face enhancers respect the mask too.
 - `modules/ui.py`: the **Occlusion Mask** and **Virtual camera** switches; the swap is held for up to 2 seconds while a hand hides the face from the detector.
 - `modules/onnx_optimize.py`: a model rewrite that makes the mask about four times faster on Apple Silicon.
@@ -126,3 +126,4 @@ If you find any of my work useful, consider donating:
 - The app: [hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam) and its contributors. Same license here: AGPL-3.0, see `LICENSE`.
 - Occlusion models: XSeg from [DeepFaceLab](https://github.com/iperov/DeepFaceLab), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). They are downloaded on first start, not stored in this repository.
 - Face models: [insightface](https://github.com/deepinsight/insightface), for non-commercial research use only.
+- Swap models HyperSwap (FaceFusion Labs, ResearchRAIL licence: research use) and AlphaFace ([paper](https://arxiv.org/abs/2601.16429), marked non-commercial), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). HyperSwap 1a is downloaded on first start, the others only when you pick them with `DLC_SWAPPER`; none is stored in this repository.
