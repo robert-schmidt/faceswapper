@@ -32,24 +32,34 @@ pip install -r requirements.txt
 
 One time only, so the virtual camera exists: open **OBS**, click **Start Virtual Camera**, allow it if macOS asks, click **Stop Virtual Camera**, quit OBS.
 
-### Windows
+### Windows (10 or 11)
 
-1. Install these (the default options are fine):
-   - [Python 3.12](https://www.python.org/downloads/) and tick **Add python.exe to PATH**
-   - [Git](https://git-scm.com/download/win)
-   - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), choosing **Desktop development with C++**
-   - [OBS Studio](https://obsproject.com/) (it provides the virtual camera)
-2. Open **PowerShell** and paste:
+1. Open **PowerShell** and paste this. It installs Python 3.12, Git, ffmpeg, OBS (it provides the virtual camera) and the C++ Build Tools (needed to build insightface). The last one takes a few minutes.
+
+```powershell
+winget install -e --id Python.Python.3.12
+winget install -e --id Git.Git
+winget install -e --id Gyan.FFmpeg
+winget install -e --id OBSProject.OBSStudio
+winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+2. Close PowerShell and open a new one, so it finds the programs you just installed. Paste:
 
 ```powershell
 git clone https://github.com/robert-schmidt/faceswapper.git
 cd faceswapper
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
+py -3.12 -m venv venv
+venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-3. **NVIDIA graphics card** (strongly recommended, it is slow without one): do the "CUDA Execution Provider (Nvidia)" steps from the [original instructions](https://github.com/hacksider/Deep-Live-Cam#gpu-acceleration).
+3. **NVIDIA graphics card** (strongly recommended, it is slow without one): update the [NVIDIA driver](https://www.nvidia.com/Download/index.aspx), then, still in the `faceswapper` folder:
+
+```powershell
+venv\Scripts\python -m pip install "onnxruntime-gpu[cuda,cudnn]==1.26.0"
+```
+
+It downloads the CUDA 12 and cuDNN 9 files the swap needs (about 1.8 GB), so you do not install the CUDA Toolkit, cuDNN or PyTorch yourself. Do not follow the CUDA steps in the original's README: they name cuDNN 8.9.7, which this version of ONNX Runtime cannot use, so the swap runs on the processor instead.
 
 ## 2. Start it
 
@@ -65,11 +75,10 @@ Windows with an NVIDIA card:
 
 ```powershell
 cd faceswapper
-venv\Scripts\activate
-python run.py --execution-provider cuda
+venv\Scripts\python run.py --execution-provider cuda
 ```
 
-No NVIDIA card: `python run.py` (works, but slowly).
+Windows without an NVIDIA card: `venv\Scripts\python run.py` (works, but slowly).
 
 The first start downloads the models, about 1.5 GB. Wait for the window to appear.
 
@@ -96,6 +105,8 @@ When Live starts, the status line shows what your machine got, for example `Occl
 
 ## If something goes wrong
 
+- **Windows: `pip install` stops at insightface with "Microsoft Visual C++ 14.0 or greater is required"**: the Build Tools did not finish installing. Run the last `winget` line again, open a new PowerShell window, and repeat the `pip install` line.
+- **Windows: "ffmpeg is not installed" or "git is not recognized"**: open a new PowerShell window; the one used for `winget` does not see the new programs.
 - **"Virtual camera unavailable"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Virtual camera** off and on.
 - **The face is not swapped while my hand covers it completely**: expected. Whatever part of the face is visible stays swapped, and the rest comes back as soon as it is visible.
 - **Hair hanging over my face gets a face painted on it**: start with a different mask model. Mac: `DLC_OCCLUDER=xseg_1,xseg_2 python run.py --execution-provider coreml`. Windows: run `$env:DLC_OCCLUDER="xseg_1,xseg_2"` first.

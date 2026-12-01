@@ -1,1 +1,1 @@
-python run.py --execution-provider cuda
+venv\Scripts\python run.py --execution-provider cuda

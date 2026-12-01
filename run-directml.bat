@@ -1,1 +1,1 @@
-python run.py --execution-provider dml
+venv\Scripts\python run.py --execution-provider dml
