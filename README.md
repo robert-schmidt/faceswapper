@@ -78,15 +78,17 @@ cd faceswapper
 venv\Scripts\python run.py --execution-provider cuda
 ```
 
+or double-click `run-cuda.bat` in the `faceswapper` folder.
+
 Windows without an NVIDIA card: `venv\Scripts\python run.py` (works, but slowly).
 
-The first start downloads the models, about 1.5 GB. Wait for the window to appear.
+The models load before the window opens, which takes up to a minute; the first start also downloads them, about 1.5 GB. Wait for the window to appear.
 
 ## 3. Use it as your webcam
 
 1. Click **Select a face** and pick a clear, front-facing photo.
 2. Turn on **Virtual camera**. Leave **Occlusion Mask** on.
-3. Choose your camera, set Resolution to **1280 x 720**, click **Live**. The first time takes 10 to 30 seconds. If macOS asks for camera access, allow it and click Live again.
+3. Choose your camera, set Resolution to **1280 x 720**, click **Live**. If macOS asks for camera access, allow it and click Live again.
 4. In Zoom, Meet, Teams or Discord, pick the camera named **OBS Virtual Camera**.
 
 Keep the "Live Preview" window open while you use it (minimised is fine).
@@ -99,19 +101,19 @@ Keep the "Live Preview" window open while you use it (minimised is fine).
 | Windows or Linux PC, NVIDIA card | not measured yet, see below |
 | PC without a graphics card (cloud test machines, measured) | about 1 frame per second: fine for photos and video files, not for live |
 
-When Live starts, the status line shows what your machine got, for example `Occlusion mask: xseg_2 (5.9 ms per pass)`. If one pass takes under 4 ms, the app adds a second model (`xseg_2 + xseg_3`) for cleaner edges.
+When Live starts, the status line shows which swap model runs on which hardware and how the mask does, for example `Face swap model: hyperswap_1a_256 on CoreMLExecutionProvider (32 ms per pass; inswapper_128 31 ms). | Occlusion mask: xseg_2 (5.9 ms per pass)`. Please include that line when you report a problem. If one pass takes under 4 ms, the app adds a second model (`xseg_2 + xseg_3`) for cleaner edges.
 
 **What has been tested:** everything above on a Mac (M2 Max) with a real camera. On every change, automated tests and a real face swap also run on Windows, Linux and macOS machines without a graphics card. **It has not been run on a real NVIDIA card yet**, so if something is off there, please open an issue.
 
 ## If something goes wrong
 
-- **Windows: `pip install` stops at insightface with "Microsoft Visual C++ 14.0 or greater is required"**: the Build Tools did not finish installing. Run the last `winget` line again, open a new PowerShell window, and repeat the `pip install` line.
+- **Windows: `pip install` stops at insightface with "Microsoft Visual C++ 14.0 or greater is required"**: the Build Tools did not finish installing. Run the last `winget` line again, open a new PowerShell window, and repeat the `pip install` line. If it still stops there: open **Visual Studio Installer** from the Start menu, click **Modify** next to Build Tools 2022, tick **Desktop development with C++**, click **Modify**, wait for it to finish, then repeat the `pip install` line in a new PowerShell window.
 - **Windows: "ffmpeg is not installed" or "git is not recognized"**: open a new PowerShell window; the one used for `winget` does not see the new programs.
 - **"Virtual camera unavailable"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Virtual camera** off and on.
 - **The face is not swapped while my hand covers it completely**: expected. Whatever part of the face is visible stays swapped, and the rest comes back as soon as it is visible.
 - **Hair hanging over my face gets a face painted on it**: start with a different mask model. Mac: `DLC_OCCLUDER=xseg_1,xseg_2 python run.py --execution-provider coreml`. Windows: run `$env:DLC_OCCLUDER="xseg_1,xseg_2"` first.
-- **Too slow**: first check which hardware is in use. After you click **Live**, the terminal window prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
-- **Eyes or face look blurry**: after you click **Live**, the terminal prints which swap model runs, for example `Face swap model: hyperswap_1a_256 on CoreMLExecutionProvider (32 ms per pass; inswapper_128 30 ms)`. `hyperswap_1a_256` draws the face at 256 pixels. `inswapper_128` draws it at 128 and the app stretches it over yours, so the closer you sit, the softer it gets; the app then sharpens it a little (`DLC_SWAP_SHARPEN=1.5` for more, `0` for none). To pick a model yourself start with `DLC_SWAPPER=hyperswap_1a_256`, `hyperswap_1b_256`, `alphaface_256` or `inswapper_128` (Windows: `$env:DLC_SWAPPER="hyperswap_1a_256"` first). AlphaFace gave the most natural close-ups in our tests but is about 6 times slower (197 ms per face on the M2 Max), so it suits fast graphics cards. For really sharp eyes on the old model, pick **GPEN-256** under **Face Enhancer** (about 80 ms more per frame on the M2 Max).
+- **Too slow**: first check which hardware is in use. The first line in the terminal window names it after `accelerator:`; `CPU (no NVIDIA driver found ...)` means the NVIDIA driver is missing, so install it (step 3 under Install). When Live starts, the status line names it too (`on CUDAExecutionProvider` on an NVIDIA card, `on CoreMLExecutionProvider` on a Mac), and before the window opens the terminal prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
+- **I prefer how the old version looked, or the face looks blurry**: pick a model under **Swap model**. It switches while Live runs (the preview pauses a few seconds while the model loads) and is remembered; a model you have not used before is downloaded first (400 to 560 MB). **Auto** picks `hyperswap_1a_256` when your hardware runs it about as fast as `inswapper_128`, the model the original app used, and `inswapper_128` otherwise. The status line shows which one runs when Live starts. `hyperswap_1a_256` draws the face at 256 pixels. `inswapper_128` draws it at 128 and the app stretches it over yours, so the closer you sit, the softer it gets; the app then sharpens it a little (`DLC_SWAP_SHARPEN=1.5` for more, `0` for none; on a grainy camera `0` looks cleaner). `hyperswap_1b_256` is the same size with a different look. AlphaFace gave the most natural close-ups in our tests but is about 6 times slower (197 ms per face on the M2 Max), so it suits fast graphics cards. For really sharp eyes on the old model, pick **GPEN-256** under **Face Enhancer** (about 80 ms more per frame on the M2 Max).
 
 ## What is different from the original
 
@@ -137,4 +139,4 @@ If you find any of my work useful, consider donating:
 - The app: [hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam) and its contributors. Same license here: AGPL-3.0, see `LICENSE`.
 - Occlusion models: XSeg from [DeepFaceLab](https://github.com/iperov/DeepFaceLab), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). They are downloaded on first start, not stored in this repository.
 - Face models: [insightface](https://github.com/deepinsight/insightface), for non-commercial research use only.
-- Swap models HyperSwap (FaceFusion Labs, ResearchRAIL licence: research use) and AlphaFace ([paper](https://arxiv.org/abs/2601.16429), marked non-commercial), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). HyperSwap 1a is downloaded on first start, the others only when you pick them with `DLC_SWAPPER`; none is stored in this repository.
+- Swap models HyperSwap (FaceFusion Labs, ResearchRAIL licence: research use) and AlphaFace ([paper](https://arxiv.org/abs/2601.16429), marked non-commercial), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). HyperSwap 1a is downloaded on first start, the others only when you pick them under **Swap model**; none is stored in this repository.

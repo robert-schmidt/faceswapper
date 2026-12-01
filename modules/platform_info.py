@@ -9,6 +9,7 @@ report of which code path the app will take.
 """
 from __future__ import annotations
 
+import os
 import platform as _platform
 import sys
 from typing import List, Tuple
@@ -35,6 +36,26 @@ def _detect_onnx_providers() -> List[str]:
         return []
 
 
+def _detect_nvidia_driver() -> bool:
+    """Whether the NVIDIA driver, which CUDA runs on, is installed.
+
+    onnxruntime-gpu lists its CUDA provider on any PC, with or without an
+    NVIDIA card, so the provider list alone can't tell.
+    """
+    if IS_WINDOWS:
+        system32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        return os.path.isfile(os.path.join(system32, "nvcuda.dll"))
+    if IS_LINUX:
+        import ctypes
+        try:
+            ctypes.CDLL("libcuda.so.1")
+            return True
+        except OSError:
+            return False
+    return False
+
+
+HAS_NVIDIA_DRIVER: bool = _detect_nvidia_driver()
 HAS_TORCH_CUDA: bool = _detect_torch_cuda()
 ONNX_PROVIDERS: List[str] = _detect_onnx_providers()
 HAS_CUDA_PROVIDER: bool = "CUDAExecutionProvider" in ONNX_PROVIDERS
@@ -68,7 +89,7 @@ def camera_backends() -> List[Tuple[int, int]]:
 
 
 def accelerator_label() -> str:
-    if HAS_CUDA_PROVIDER:
+    if HAS_CUDA_PROVIDER and HAS_NVIDIA_DRIVER:
         return "CUDA (NVIDIA)"
     if IS_APPLE_SILICON and HAS_COREML_PROVIDER:
         return "CoreML (Apple Neural Engine)"
@@ -78,6 +99,8 @@ def accelerator_label() -> str:
         return "OpenVINO (Intel)"
     if HAS_DML_PROVIDER:
         return "DirectML"
+    if HAS_CUDA_PROVIDER:
+        return "CPU (no NVIDIA driver found, so CUDA can't run)"
     return "CPU"
 
 

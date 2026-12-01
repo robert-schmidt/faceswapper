@@ -50,7 +50,13 @@ def get_face_analyser() -> Any:
                 )
                 from modules.model_downloader import ensure_insightface_pack
 
-                ensure_insightface_pack('buffalo_l')
+                # Without the whole pack insightface fails with a bare
+                # AssertionError, or (no recognition model) swaps nothing.
+                if not ensure_insightface_pack('buffalo_l'):
+                    raise RuntimeError(
+                        "Could not download the face detection models (buffalo_l). "
+                        "Check your internet connection and try again."
+                    )
                 providers = build_provider_config()
                 analyser = insightface.app.FaceAnalysis(
                     name='buffalo_l',

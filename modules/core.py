@@ -141,7 +141,12 @@ def suggest_max_memory() -> int:
 
 def suggest_default_execution_provider() -> str:
     """Pick the best available provider: cuda > rocm > coreml > openvino > dml > cpu."""
+    from modules.platform_info import HAS_NVIDIA_DRIVER
     available = encode_execution_providers(onnxruntime.get_available_providers())
+    if not HAS_NVIDIA_DRIVER:
+        # onnxruntime-gpu lists CUDA on every PC; without the driver it only
+        # fails on each model load and falls back to the CPU.
+        available = [p for p in available if p not in ('cuda', 'tensorrt')]
     for pref in ('cuda', 'rocm', 'coreml', 'openvino', 'dml'):
         if pref in available:
             return pref
@@ -312,16 +317,9 @@ def start() -> None:
         clean_temp(modules.globals.target_path)
         return
     
-    # handle audio
-    if modules.globals.keep_audio:
-        if modules.globals.keep_fps:
-            update_status('Restoring audio...')
-        else:
-            update_status('Restoring audio might cause issues as fps are not kept...')
-        restore_audio(modules.globals.target_path, modules.globals.output_path)
-    else:
-        move_temp(modules.globals.target_path, modules.globals.output_path)
-    
+    if not _save_video(modules.globals.target_path, modules.globals.output_path):
+        return
+
     # clean and validate
     clean_temp(modules.globals.target_path)
     
@@ -330,6 +328,55 @@ def start() -> None:
         update_status(f'Video processing succeeded! Total time: {total_time:.2f}s')
     else:
         update_status('Processing to video failed!')
+
+
+def _save_video(target_path: str, output_path: str) -> bool:
+    """Puts the finished video at output_path, with the sound when asked for."""
+    try:
+        if modules.globals.keep_audio:
+            if modules.globals.keep_fps:
+                update_status('Restoring audio...')
+            else:
+                update_status('Restoring audio might cause issues as fps are not kept...')
+            restore_audio(target_path, output_path)
+        else:
+            move_temp(target_path, output_path)
+        return True
+    except OSError as error:
+        # Windows can't replace a file another program has open (a video
+        # player, say). Keep the result next to it: the temp folder is
+        # cleaned when the window closes.
+        from modules.utilities import get_temp_output_path
+        kept = get_temp_output_path(target_path)
+        beside = '{0}-new{1}'.format(*os.path.splitext(output_path))
+        try:
+            shutil.move(kept, beside)
+            kept = beside
+        except OSError:
+            pass  # stays in the temp folder
+        update_status(f'Could not save {output_path}: is it open in another program? '
+                      f'The new video is {kept} ({error})')
+        return False
+
+
+def preload_models() -> None:
+    """Loads the models the window needs, before it opens.
+
+    Creating an ONNX Runtime session holds Python's lock in native code for
+    seconds at a time, which freezes the window whichever thread does it
+    ("Not Responding" on Windows): the first click on Live took 15-20 s. Here
+    the console shows the progress, and the README says to wait for the window.
+    """
+    if 'face_swapper' not in modules.globals.frame_processors:
+        return
+    from modules.face_analyser import get_face_analyser
+    from modules.processors.frame.face_swapper import get_face_swapper, get_occluders
+    try:
+        get_face_analyser()
+        if get_face_swapper() is not None and modules.globals.occlusion_mask:
+            get_occluders()
+    except Exception as error:  # the window still opens; Live and Start say what is wrong
+        print(f'[DLC.CORE] Could not load the models yet: {error}')
 
 
 def destroy(to_quit=True) -> None:
@@ -341,17 +388,21 @@ def destroy(to_quit=True) -> None:
 
 def run() -> None:
     parse_args()
+    if not modules.globals.headless:
+        ui.load_switch_states()  # the window's saved Swap model and mask are what downloads and loads
+    # Exit code 1 on a failed check, so run-cuda.bat keeps its window open and the message can be read.
     if not pre_check():
-        return
-    for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-        if not frame_processor.pre_check():
-            return
-    # Pre-load face analyser in main thread before GUI starts
-    #from modules.face_analyser import get_face_analyser
-    #get_face_analyser()
+        sys.exit(1)
+    # Only the processors asked for here: an enhancer switched on in the window
+    # (its saved state is loaded above) loads when used, and retries offline.
+    from modules.processors.frame.core import load_frame_processor_module
+    for name in modules.globals.frame_processors:
+        if not load_frame_processor_module(name).pre_check():
+            sys.exit(1)
     limit_resources()
     if modules.globals.headless:
         start()
     else:
+        preload_models()
         window = ui.init(start, destroy, modules.globals.lang)
         window.mainloop()

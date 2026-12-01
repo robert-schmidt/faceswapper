@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 FACE_SWAPPER = None
+_LOADED_FOR = None  # the Swap model choice FACE_SWAPPER was loaded for ("" = automatic)
 THREAD_LOCK = threading.Lock()
 NAME = "DLC.FACE-SWAPPER"
 
@@ -216,8 +217,19 @@ def pre_check() -> bool:
         )
         return False
 
-    # Occlusion mask models. Optional: a failed download only costs the mask.
     from modules import model_downloader
+
+    # The face detection models. Live and every photo or video need them, so
+    # they come now, before the window opens, not on the first click on Live.
+    if not model_downloader.ensure_insightface_pack("buffalo_l"):
+        update_status(
+            "Could not download the face detection models (buffalo_l, about 340 MB). "
+            "Check your internet connection and start again.",
+            NAME,
+        )
+        return False
+
+    # Occlusion mask models. Optional: a failed download only costs the mask.
     for name in OCCLUDER_NAMES or OCCLUDER_AUTO:
         target = os.path.join(models_dir, f"{name}.onnx")
         complete = os.path.isfile(target) and os.path.getsize(target) == OCCLUDER_SIZES[name]
@@ -229,16 +241,28 @@ def pre_check() -> bool:
                 "until it is in the models folder.",
                 NAME,
             )
-    name = SWAPPER_NAME or SWAPPER_AUTO
-    if name in SWAPPER_256:
-        release, size, _ = SWAPPER_256[name]
-        target = os.path.join(models_dir, f"{name}.onnx")
-        complete = os.path.isfile(target) and os.path.getsize(target) == size
-        if not complete and not model_downloader._download(
-            f"{name}.onnx", _FACEFUSION_RELEASES + f"{release}/{name}.onnx", target, size
-        ):
-            update_status(f"Could not download {name}.onnx; using inswapper_128.", NAME)
+    name = _wanted_model() or SWAPPER_AUTO
+    if name in SWAPPER_256 and not _ensure_swapper_256(name):
+        update_status(f"Could not download {name}.onnx; using inswapper_128.", NAME)
     return True
+
+
+def _ensure_swapper_256(name: str) -> bool:
+    """Downloads a 256-px swap model unless it is complete in the models folder."""
+    from modules import model_downloader
+    release, size, _ = SWAPPER_256[name]
+    target = os.path.join(models_dir, f"{name}.onnx")
+    with model_downloader._lock_for(target):  # two switches to one model: one download
+        if os.path.isfile(target) and os.path.getsize(target) == size:
+            return True
+        return model_downloader._download(f"{name}.onnx", _FACEFUSION_RELEASES + f"{release}/{name}.onnx", target, size)
+
+
+def _wanted_model() -> str:
+    """The model picked under Swap model, else DLC_SWAPPER; "" = choose automatically."""
+    choice = getattr(modules.globals, "swap_model", "auto")
+    return choice if choice in SWAP_MODEL_CHOICES and choice != "auto" else SWAPPER_NAME
+
 
 
 def pre_start() -> bool:
@@ -258,96 +282,133 @@ def pre_start() -> bool:
 
 
 def get_face_swapper() -> Any:
-    global FACE_SWAPPER
-    said = []  # shown after the lock: the UI's update_status pumps the event loop
-
+    global FACE_SWAPPER, _LOADED_FOR
+    if FACE_SWAPPER is not None:  # no lock: a model switch loading meanwhile must not stall frames
+        return FACE_SWAPPER
+    # Nothing is said while THREAD_LOCK is held: on the UI thread update_status
+    # runs the event loop, and anything that then wants the swapper again
+    # waits on this lock forever. Messages are collected and shown after it.
+    said = []
+    update_status("Loading the face swap model...", NAME)
     with THREAD_LOCK:
         if FACE_SWAPPER is None:
-            # Prefer FP16 on GPUs with Tensor Cores (Turing+) — half the
-            # memory bandwidth, faster inference.  Fall back to FP32 for
-            # older GPUs (e.g. GTX 16xx) where FP16 can produce NaN.
-            fp32_path = os.path.join(models_dir, "inswapper_128.onnx")
-            fp16_path = os.path.join(models_dir, "inswapper_128_fp16.onnx")
-            use_fp16 = _HAS_TORCH_CUDA and os.path.exists(fp16_path)
-            if use_fp16:
-                model_path = fp16_path
-            elif os.path.exists(fp32_path):
-                model_path = fp32_path
-            else:
-                if not pre_check():
-                    return None
-                model_path = fp16_path if os.path.exists(fp16_path) else fp32_path
-                if not os.path.exists(model_path):
-                    update_status(f"No inswapper model found in {models_dir}.", NAME)
-                    return None
-            # On Apple Silicon, rewrite Pad(reflect) → Slice+Concat so
-            # CoreML can run the entire model in a single partition on
-            # the Neural Engine instead of bouncing between CPU and ANE.
-            if IS_APPLE_SILICON:
-                from modules.onnx_optimize import optimize_for_coreml
-                model_path = optimize_for_coreml(model_path)
-
-            update_status(f"Loading face swapper model from: {model_path}", NAME)
-            try:
-                providers_config = []
-                for p in modules.globals.execution_providers:
-                    if p == "CoreMLExecutionProvider" and IS_APPLE_SILICON:
-                        # Enhanced CoreML configuration for M1-M5
-                        providers_config.append((
-                            "CoreMLExecutionProvider",
-                            {
-                                "ModelFormat": "MLProgram",
-                                "MLComputeUnits": "ALL",  # Use Neural Engine + GPU + CPU
-                                "SpecializationStrategy": "FastPrediction",
-                                "AllowLowPrecisionAccumulationOnGPU": 1,
-                                "EnableOnSubgraphs": 1,
-                            }
-                        ))
-                    elif p == "CUDAExecutionProvider":
-                        # Use bare provider — ONNX Runtime defaults are
-                        # fastest on modern GPUs (Blackwell/sm_120).
-                        providers_config.append(p)
-                    elif p == "OpenVINOExecutionProvider":
-                        providers_config.append(OPENVINO_PROVIDER_CONFIG)
-                    else:
-                        providers_config.append(p)
-                swapper = insightface.model_zoo.get_model(
-                    model_path,
-                    providers=providers_config,
-                )
-                # Set up CUDA graph session for faster inference
-                if _HAS_TORCH_CUDA and any(
-                    p == "CUDAExecutionProvider" or
-                    (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
-                    for p in providers_config
-                ):
-                    _init_cuda_graph_session(model_path, swapper)
-                # ONNX Runtime quietly falls back to the CPU when the asked-for
-                # backend cannot start (e.g. CUDA libraries missing): say so.
-                session = getattr(swapper, "session", None)
-                active = session.get_providers() if hasattr(session, "get_providers") else []
-                wanted = [p for p in modules.globals.execution_providers if p != "CPUExecutionProvider"]
-                if active and wanted and set(active) <= {"CPUExecutionProvider"}:
-                    said.append(
-                        f"{wanted[0]} did not start, so the face swap runs on the CPU and will be slow "
-                        "(normal on a PC without a supported graphics card; otherwise see "
-                        "'Too slow' in the README).")
-                else:
-                    said.append("Face swapper model loaded successfully"
-                                + (f" ({active[0]})." if active else "."))
-            except Exception as e:
-                update_status(f"Error loading face swapper model: {e}", NAME)
-                return None
-            # ponytail: inswapper always loads first as the fallback, even when DLC_SWAPPER
-            # names another model; load only that one if start time matters.
-            FACE_SWAPPER, note = _prefer_256(swapper)
-            said.append(note)
-            if FACE_SWAPPER is not swapper:  # free inswapper's CUDA graph copy
-                _cuda_graph_session.update(session=None, io_binding=None, ort_input=None,
-                                           ort_latent=None, recorded=False)
+            wanted = _wanted_model()
+            FACE_SWAPPER, _LOADED_FOR = _load_face_swapper(said, wanted), wanted
     for text in said:
         update_status(text, NAME)
     return FACE_SWAPPER
+
+
+def switch_face_swapper() -> None:
+    """Puts the model now chosen under Swap model in place of the running one,
+    which keeps swapping until the new one is ready. Run it off the UI thread."""
+    global FACE_SWAPPER, _LOADED_FOR
+    name = _wanted_model() or SWAPPER_AUTO
+    # Outside the lock: a first use downloads 400 to 560 MB.
+    if name in SWAPPER_256 and not _ensure_swapper_256(name):
+        update_status(f"Could not download {name}.onnx; the current swap model stays on.", NAME)
+        return
+    said = []
+    # _cuda_graph_lock: loading inswapper re-records the CUDA graph the running
+    # inswapper replays from; frames wait for it instead of reading it half-made.
+    with THREAD_LOCK, _cuda_graph_lock:
+        wanted = _wanted_model()
+        if (wanted or SWAPPER_AUTO) != name:
+            return  # picked again since: that pick's own job downloads and loads it
+        if FACE_SWAPPER is None or _LOADED_FOR != wanted:  # an earlier switch may have loaded it
+            new = _load_face_swapper(said, wanted)
+            if new is not None:
+                FACE_SWAPPER, _LOADED_FOR = new, wanted
+    for text in said:
+        update_status(text, NAME)
+
+
+def _load_face_swapper(said: list, choice: str) -> Any:
+    """Loads the swap model, or returns None. Called with THREAD_LOCK held."""
+    # Prefer FP16 on GPUs with Tensor Cores (Turing+) — half the
+    # memory bandwidth, faster inference.  Fall back to FP32 for
+    # older GPUs (e.g. GTX 16xx) where FP16 can produce NaN.
+    fp32_path = os.path.join(models_dir, "inswapper_128.onnx")
+    fp16_path = os.path.join(models_dir, "inswapper_128_fp16.onnx")
+    use_fp16 = _HAS_TORCH_CUDA and os.path.exists(fp16_path)
+    if use_fp16:
+        model_path = fp16_path
+    elif os.path.exists(fp32_path):
+        model_path = fp32_path
+    else:
+        if not pre_check():
+            return None
+        model_path = fp16_path if os.path.exists(fp16_path) else fp32_path
+        if not os.path.exists(model_path):
+            said.append(f"No inswapper model found in {models_dir}.")
+            return None
+    # On Apple Silicon, rewrite Pad(reflect) → Slice+Concat so
+    # CoreML can run the entire model in a single partition on
+    # the Neural Engine instead of bouncing between CPU and ANE.
+    if IS_APPLE_SILICON:
+        from modules.onnx_optimize import optimize_for_coreml
+        model_path = optimize_for_coreml(model_path)
+
+    print(f"[{NAME}] Loading face swapper model from: {model_path}")
+    try:
+        providers_config = []
+        for p in modules.globals.execution_providers:
+            if p == "CoreMLExecutionProvider" and IS_APPLE_SILICON:
+                # Enhanced CoreML configuration for M1-M5
+                providers_config.append((
+                    "CoreMLExecutionProvider",
+                    {
+                        "ModelFormat": "MLProgram",
+                        "MLComputeUnits": "ALL",  # Use Neural Engine + GPU + CPU
+                        "SpecializationStrategy": "FastPrediction",
+                        "AllowLowPrecisionAccumulationOnGPU": 1,
+                        "EnableOnSubgraphs": 1,
+                    }
+                ))
+            elif p == "CUDAExecutionProvider":
+                # Use bare provider — ONNX Runtime defaults are
+                # fastest on modern GPUs (Blackwell/sm_120).
+                providers_config.append(p)
+            elif p == "OpenVINOExecutionProvider":
+                providers_config.append(OPENVINO_PROVIDER_CONFIG)
+            else:
+                providers_config.append(p)
+        swapper = insightface.model_zoo.get_model(
+            model_path,
+            providers=providers_config,
+        )
+        # Set up CUDA graph session for faster inference
+        if _HAS_TORCH_CUDA and any(
+            p == "CUDAExecutionProvider" or
+            (isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
+            for p in providers_config
+        ):
+            _init_cuda_graph_session(model_path, swapper)
+        # ONNX Runtime quietly falls back to the CPU when the asked-for
+        # backend cannot start (e.g. CUDA libraries missing): say so.
+        session = getattr(swapper, "session", None)
+        active = session.get_providers() if hasattr(session, "get_providers") else []
+        wanted = [p for p in modules.globals.execution_providers if p != "CPUExecutionProvider"]
+        if active and wanted and set(active) <= {"CPUExecutionProvider"}:
+            said.append(
+                f"{wanted[0]} did not start, so the face swap runs on the CPU and will be slow "
+                "(normal on a PC without a supported graphics card; otherwise see "
+                "'Too slow' in the README).")
+        else:
+            said.append("Face swapper model loaded successfully"
+                        + (f" ({active[0]})." if active else "."))
+    except Exception as e:
+        said.append(f"Error loading face swapper model: {e}")
+        return None
+    # ponytail: inswapper always loads first as the fallback, even when another
+    # model is chosen; load only that one if start time matters.
+    chosen, note = _prefer_256(swapper, choice)
+    said.append(note)
+    STATUS_NOTES["swap"] = note
+    if chosen is not swapper:  # free inswapper's CUDA graph copy
+        _cuda_graph_session.update(session=None, io_binding=None, ort_input=None,
+                                   ort_latent=None, recorded=False)
+    return chosen
 
 
 class _Swapper256:
@@ -408,7 +469,7 @@ def _load_swapper_256(name: str) -> Any:
 
     model_path = os.path.join(models_dir, f"{name}.onnx")
     if not os.path.isfile(model_path):
-        return None  # pre_check already said the download failed
+        return None  # pre_check or switch_face_swapper already said the download failed
     if _sha256(model_path) != SWAPPER_256[name][2]:
         raise ValueError(f"{name}.onnx is not the file this app was tested with. "
                          "Delete it from the models folder and restart to download it again")
@@ -422,18 +483,19 @@ def _load_swapper_256(name: str) -> Any:
     return _Swapper256(name, onnxruntime.InferenceSession(model_path, providers=providers))
 
 
-def _prefer_256(inswapper: Any) -> tuple:
-    """(model, status line): the 256-px model when asked for, or when it is not clearly slower here."""
-    name = SWAPPER_NAME or SWAPPER_AUTO
+def _prefer_256(inswapper: Any, wanted: str) -> tuple:
+    """(model, status line): ``wanted`` (a _wanted_model() value), or with "" the
+    256-px model unless it is clearly slower here than inswapper_128."""
+    name = wanted or SWAPPER_AUTO
     if name not in SWAPPER_256:
-        return inswapper, "Face swap model: inswapper_128 (DLC_SWAPPER)."
+        return inswapper, "Face swap model: inswapper_128 (chosen)."
     try:
         candidate = _load_swapper_256(name)
         if candidate is None:
-            return inswapper, f"Face swap model: inswapper_128 ({name}.onnx is not in the models folder)."
+            return inswapper, f"Face swap model: inswapper_128 ({name}.onnx could not be downloaded)."
         ms = _session_pass_ms(candidate.session)
         where = candidate.session.get_providers()[0]
-        if SWAPPER_NAME:
+        if wanted:
             return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass)."
         base = _session_pass_ms(inswapper.session)
         # ponytail: one timing at start; a fixed 1.25x / 10 ms rule, not a frame budget.
@@ -501,6 +563,8 @@ SWAPPER_256 = {
 # Default: HyperSwap 1a (FaceFusion's own default) unless it is clearly slower
 # than inswapper_128 on this machine. DLC_SWAPPER names one model instead.
 SWAPPER_AUTO = "hyperswap_1a_256"
+# What the Swap model menu offers. "auto" leaves it to DLC_SWAPPER, else the rule above.
+SWAP_MODEL_CHOICES = ("auto", "inswapper_128", *SWAPPER_256)
 SWAPPER_NAME = os.environ.get("DLC_SWAPPER", "").strip().lower()
 if SWAPPER_NAME and SWAPPER_NAME not in SWAPPER_256 and SWAPPER_NAME != "inswapper_128":
     print(f"DLC_SWAPPER={SWAPPER_NAME} is not a known swap model; choosing automatically")
@@ -549,6 +613,9 @@ OCCLUDER_CONTOUR_FEATHER = 5.0
 # when finding the face contour, so they don't get the wide feather.
 _OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
 _OCCLUDERS: Any = None  # onnxruntime sessions, or False once loading has failed
+# The last load's status lines ("swap", "mask"). The models load before the
+# window opens, so Live shows these again when it starts.
+STATUS_NOTES: dict = {}
 # inswapper_128 draws a 128px face that is stretched over the face in the
 # frame, which leaves the eyes soft. A light unsharp mask on the swapped crop
 # brings the edges back and touches only pixels that are pasted, so a hand or
@@ -628,6 +695,7 @@ def get_occluders() -> Any:
                 except Exception as e:
                     status = f"Occlusion mask unavailable: {e}"
                     _OCCLUDERS = False
+                STATUS_NOTES["mask"] = status
         # Outside the lock: the UI's update_status pumps the event loop.
         if status:
             update_status(status, NAME)
@@ -687,7 +755,7 @@ _cuda_graph_session = {
 # Serializes CUDA-graph replay. The io_binding + ort_input/ort_latent are
 # shared across threads and run_with_iobinding mutates GPU-side buffers;
 # concurrent calls would produce wrong output.
-_cuda_graph_lock = threading.Lock()
+_cuda_graph_lock = threading.RLock()
 
 
 class _CudaGraphSessionAdapter:
@@ -1066,7 +1134,7 @@ class AsyncLiveSwapper:
         _put_latest(self._jobs, job)
 
         # A result made for a previous source image must not be pasted.
-        if result is None or result[0] is not source_face:
+        if result is None or result[0] is not source_face or result[1].shape[0] != face_swapper.input_size[0]:
             return frame
         return paste_swapped_face(frame, result[1], M, target_face)
 

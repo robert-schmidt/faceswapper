@@ -3,6 +3,7 @@
 from typing import Any, List
 import os
 import threading
+import time
 
 import modules.globals
 import modules.processors.frame.core
@@ -71,19 +72,52 @@ def pre_start() -> bool:
     return True
 
 
+# Live asks for the model on every frame: after a failed download or load,
+# wait this long before trying again instead of stalling every frame.
+RETRY_AFTER_S = 60.0
+_FAILED_AT = None
+_FAILED_WHY = ""
+_REPORTED_ERROR = None
+
+
+def _say_once(text: str) -> None:
+    global _REPORTED_ERROR
+    if text != _REPORTED_ERROR:
+        _REPORTED_ERROR = text
+        update_status(text, NAME)
+
+
 def get_enhancer() -> Any:
-    global ENHANCER
+    global ENHANCER, _FAILED_AT, _FAILED_WHY, _REPORTED_ERROR
+    note = None
+    if ENHANCER is None:
+        if _FAILED_AT is not None and time.monotonic() - _FAILED_AT < RETRY_AFTER_S:
+            raise RuntimeError(_FAILED_WHY)
+        from modules.model_downloader import download_note
+        note = download_note(MODEL_FILE)
+        if note:
+            _REPORTED_ERROR = None  # a failure after this note is news again
+            update_status(note, NAME)
     with THREAD_LOCK:
         if ENHANCER is None:
-            model_path = _obtain_model()
-            if model_path is None:
-                raise FileNotFoundError(
-                    f"Model file not found: {os.path.join(models_dir, MODEL_FILE)}"
-                )
-            print(f"{NAME}: Loading ONNX model from {model_path}")
-            ENHANCER = create_onnx_session(model_path)
-            warmup_session(ENHANCER)
+            # Threads that queued here during a failed attempt don't each retry it.
+            if _FAILED_AT is not None and time.monotonic() - _FAILED_AT < RETRY_AFTER_S:
+                raise RuntimeError(_FAILED_WHY)
+            try:
+                model_path = _obtain_model()
+                if model_path is None:
+                    raise FileNotFoundError(
+                        f"Model file not found: {os.path.join(models_dir, MODEL_FILE)}"
+                    )
+                print(f"{NAME}: Loading ONNX model from {model_path}")
+                ENHANCER = create_onnx_session(model_path)
+                warmup_session(ENHANCER)
+            except Exception as error:
+                _FAILED_AT, _FAILED_WHY = time.monotonic(), f"{error} (trying again in a minute)"
+                raise RuntimeError(_FAILED_WHY) from error
             print(f"{NAME}: Model loaded successfully.")
+    if note:
+        update_status(f"{MODEL_FILE} is ready.", NAME)
     return ENHANCER
 
 
@@ -91,7 +125,7 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
     try:
         session = get_enhancer()
     except Exception as e:
-        print(f"{NAME}: {e}")
+        _say_once(f"{MODEL_FILE} is off: {e}")
         return temp_frame
     try:
         return enhance_face_onnx(temp_frame, face, session, INPUT_SIZE)

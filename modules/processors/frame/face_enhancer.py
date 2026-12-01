@@ -3,6 +3,7 @@
 from typing import Any, List
 import cv2
 import threading
+import time
 import numpy as np
 import os
 
@@ -66,25 +67,44 @@ def pre_start() -> bool:
     return True
 
 
+_REPORTED_LOAD_ERROR = None
+# Live asks for the model on every frame: after a failed download or load,
+# wait this long before trying again instead of stalling every frame.
+RETRY_AFTER_S = 60.0
+_FAILED_AT = None
+_FAILED_WHY = ""
+
+
 def get_face_enhancer() -> onnxruntime.InferenceSession:
     """
     Initializes and returns the GFPGAN ONNX Runtime inference session,
     using the execution providers configured in modules.globals.
     """
-    global FACE_ENHANCER
+    global FACE_ENHANCER, _FAILED_AT, _FAILED_WHY, _REPORTED_LOAD_ERROR
 
+    note = None
+    if FACE_ENHANCER is None:
+        if _FAILED_AT is not None and time.monotonic() - _FAILED_AT < RETRY_AFTER_S:
+            raise RuntimeError(_FAILED_WHY)
+        from modules.model_downloader import download_note
+        note = download_note(MODEL_FILE)
+        if note:
+            _REPORTED_LOAD_ERROR = None  # a failure after this note is news again
+            update_status(note, NAME)
     with THREAD_LOCK:
         if FACE_ENHANCER is None:
+            # Threads that queued here during a failed attempt don't each retry it.
+            if _FAILED_AT is not None and time.monotonic() - _FAILED_AT < RETRY_AFTER_S:
+                raise RuntimeError(_FAILED_WHY)
             from modules.model_downloader import ensure_model
 
             model_path = ensure_model(MODEL_FILE)
 
             if model_path is None:
-                raise FileNotFoundError(
-                    f"{NAME}: Model not found at "
-                    f"{os.path.join(models_dir, MODEL_FILE)} and could not be "
-                    "downloaded"
-                )
+                _FAILED_AT = time.monotonic()
+                _FAILED_WHY = (f"{MODEL_FILE} is not in the models folder and could not be "
+                               "downloaded (trying again in a minute)")
+                raise FileNotFoundError(_FAILED_WHY)
 
             try:
                 from modules.processors.frame._onnx_enhancer import (
@@ -112,15 +132,16 @@ def get_face_enhancer() -> onnxruntime.InferenceSession:
             except Exception as e:
                 print(f"{NAME}: Error loading GFPGAN ONNX model: {e}")
                 FACE_ENHANCER = None
-                raise RuntimeError(
-                    f"{NAME}: Failed to load GFPGAN ONNX model: {e}"
-                )
+                _FAILED_AT = time.monotonic()
+                _FAILED_WHY = f"Failed to load the GFPGAN model: {e} (trying again in a minute)"
+                raise RuntimeError(_FAILED_WHY)
 
     if FACE_ENHANCER is None:
         raise RuntimeError(
             f"{NAME}: Failed to initialize GFPGAN ONNX session. Check logs."
         )
-
+    if note:
+        update_status(f"{MODEL_FILE} is ready.", NAME)
     return FACE_ENHANCER
 
 
@@ -309,7 +330,16 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
             Also enables temporal caching — inference runs every
             _ENH_INTERVAL frames, reusing the cached result otherwise.
     """
-    session = get_face_enhancer()
+    try:
+        session = get_face_enhancer()
+    except Exception as error:
+        # Skip the enhancer, not the frame: an exception here used to end the
+        # Live worker and freeze the preview on its last frame, silently.
+        global _REPORTED_LOAD_ERROR
+        if str(error) != _REPORTED_LOAD_ERROR:
+            _REPORTED_LOAD_ERROR = str(error)
+            update_status(f"GFPGAN is off: {error}", NAME)
+        return temp_frame
 
     # Determine model input resolution from the session metadata
     input_info = session.get_inputs()[0]

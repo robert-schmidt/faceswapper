@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 from typing import Callable, List, Optional, Tuple
 
@@ -25,11 +26,13 @@ import numpy as np
 import requests
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
+    QEventLoop,
     QObject,
     QThread,
     QTimer,
     Qt,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
@@ -236,6 +239,9 @@ ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
 # ponytail: fixed hold at a stale position; a face tracker if heads move a lot
 # while covered.
 OCCLUDED_FACE_HOLD_S = 2.0
+# One failed camera read (a USB hiccup) does not end Live; this long without
+# a picture does, with a message instead of the window just closing.
+CAMERA_SILENCE_S = 2.0
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
 _LANG: Optional[LanguageManager] = None
@@ -348,6 +354,7 @@ def save_switch_states():
         "mouth_mask_size": modules.globals.mouth_mask_size,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "swap_model": modules.globals.swap_model,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -392,6 +399,9 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
+        if state.get("swap_model") in SWAP_MODEL_CHOICES:
+            modules.globals.swap_model = state["swap_model"]
     except FileNotFoundError:
         pass
     except (OSError, json.JSONDecodeError):
@@ -414,6 +424,47 @@ def _emit_status(text: str) -> None:
     _BRIDGE.statusChanged.emit(text)
 
 
+class _Job(QObject):
+    """Brings a background job's result back to the UI thread."""
+
+    done = Signal(object)
+
+    def __init__(self, then: Callable):
+        super().__init__()
+        self._then = then
+        self.done.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def _finish(self, result) -> None:
+        _JOBS.discard(self)
+        self._then(result)
+
+
+_JOBS: set = set()  # keeps each _Job alive until its result is back
+
+
+def _in_background(work: Callable, then: Callable = lambda _result: None) -> None:
+    """Runs work() off the UI thread, then then(result) on it.
+
+    Rendering a video takes minutes. On the UI thread, Windows marks the window
+    "Not Responding" after 5 s and offers to close it, which kills the render.
+    work() reaches the UI only through update_status, which is thread-safe.
+    """
+    job = _Job(then)
+    _JOBS.add(job)
+
+    def run() -> None:
+        result = None
+        try:
+            result = work()
+        except Exception as error:
+            traceback.print_exc()
+            update_status(f"Processing failed: {error}")
+        job.done.emit(result)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 # ─── public API ──────────────────────────────────────────────────────────
 
 
@@ -422,13 +473,24 @@ def update_status(text: str) -> None:
     _emit_status(_(text))
     if _APP is not None and QThread.currentThread() is _APP.thread():
         # On UI thread — flush events so the user sees the update during
-        # long synchronous start() runs.
-        _APP.processEvents()
+        # long synchronous loads. Not clicks: a second click on Live while
+        # the models load would re-enter the loader that holds its lock and
+        # hang the app for good. Qt delivers them once the handler returns.
+        _APP.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
 
 def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
     from numpy import ndarray
-    from modules.predicter import predict_frame, predict_image, predict_video
+    try:
+        from modules.predicter import predict_frame, predict_image, predict_video
+    except ImportError as error:
+        # The filter needs a Keras backend, which requirements.txt leaves out.
+        # The filter was asked for, so skip the work rather than run unfiltered.
+        update_status(
+            f"The NSFW filter needs PyTorch: run  venv\\Scripts\\python -m pip install torch  "
+            f"(Mac/Linux: venv/bin/python -m pip install torch), or turn the filter off. ({error})"
+        )
+        return True
 
     check_nsfw = None
     if isinstance(target, str):
@@ -685,6 +747,19 @@ class MainWindow(QMainWindow):
         self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
         self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
         grid.addWidget(self.cb_enhancer, enhancer_row, 1, 1, 2)
+
+        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
+        grid.addWidget(QLabel(_("Swap model:")), enhancer_row + 1, 0)
+        self.cb_swap_model = QComboBox()
+        self.cb_swap_model.addItems(["Auto" if name == "auto" else name for name in SWAP_MODEL_CHOICES])
+        self.cb_swap_model.setCurrentIndex(SWAP_MODEL_CHOICES.index(modules.globals.swap_model))
+        self.cb_swap_model.currentIndexChanged.connect(
+            lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
+        self.cb_swap_model.setToolTip(_(
+            "inswapper_128: the original model. hyperswap_1a_256 / 1b: sharper (256 px), "
+            "a different look. alphaface_256: most natural close-ups, about 6x slower. "
+            "Auto: hyperswap_1a_256 where it is about as fast as inswapper_128, else inswapper_128."))
+        grid.addWidget(self.cb_swap_model, enhancer_row + 1, 1, 1, 2)
 
         return card
 
@@ -1005,6 +1080,23 @@ class MainWindow(QMainWindow):
             _update_tumbler(selected, True)
         save_switch_states()
 
+    def _on_swap_model_change(self, name: str) -> None:
+        from modules.processors.frame.face_swapper import switch_face_swapper
+        modules.globals.swap_model = name
+        save_switch_states()
+        update_status(f"Swap model: {name}. Loading it (a first use downloads 400 to 560 MB); "
+                      "the current one keeps running until then...")
+        # No Start until it is in place: a render would change model partway.
+        self._switching = getattr(self, "_switching", 0) + 1
+        self.btn_start.setEnabled(False)
+
+        def switched(_result) -> None:
+            self._switching -= 1
+            if not self._switching:
+                self.btn_start.setEnabled(True)
+
+        _in_background(switch_face_swapper, switched)
+
     def _on_transparency_change(self, value: float) -> None:
         modules.globals.opacity = value
         pct = int(value * 100)
@@ -1041,18 +1133,35 @@ class MainWindow(QMainWindow):
             return
         if modules.globals.map_faces:
             modules.globals.source_target_map = []
+            find = lambda: None  # noqa: E731
             if is_image(modules.globals.target_path):
-                update_status("Getting unique faces")
-                get_unique_faces_from_target_image()
+                find = get_unique_faces_from_target_image
             elif is_video(modules.globals.target_path):
-                update_status("Getting unique faces")
-                get_unique_faces_from_target_video()
-            if modules.globals.source_target_map:
-                _open_mapper_dialog(self._start_cb, modules.globals.source_target_map)
-            else:
-                update_status("No faces found in target")
+                find = get_unique_faces_from_target_video
+            update_status("Getting unique faces")
+
+            def found(result) -> None:
+                self._set_busy(False)
+                if result is None:
+                    return  # it failed, and said why
+                if modules.globals.source_target_map:
+                    _open_mapper_dialog(self._start_cb, modules.globals.source_target_map)
+                else:
+                    update_status("No faces found in target")
+
+            self._set_busy(True)
+            _in_background(lambda: find() or True, found)
         else:
             self._select_output_and_start()
+
+    def _set_busy(self, busy: bool) -> None:
+        """While a job runs in the background, nothing that changes what it reads."""
+        widgets = (self.btn_start, self.btn_select_source, self.btn_select_target,
+                   self.btn_swap, self.btn_live, self.sw_map_faces, self.cb_swap_model)
+        if busy:
+            self._enabled_before = {w: w.isEnabled() for w in widgets}
+        for w in widgets:
+            w.setEnabled(not busy and getattr(self, "_enabled_before", {}).get(w, True))
 
     def _select_output_and_start(self) -> None:
         global _RECENT_OUTPUT_DIR
@@ -1073,7 +1182,8 @@ class MainWindow(QMainWindow):
         if path:
             modules.globals.output_path = path
             _RECENT_OUTPUT_DIR = os.path.dirname(path)
-            self._start_cb()
+            self._set_busy(True)
+            _in_background(self._start_cb, lambda _result: self._set_busy(False))
 
     def _on_toggle_preview(self) -> None:
         if _PREVIEW is None:
@@ -1091,6 +1201,15 @@ class MainWindow(QMainWindow):
             update_status("No camera available")
             return
         camera_index = self._camera_indices[idx]
+        if (_WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible()
+                and _WEBCAM_PREVIEW.camera_index == camera_index
+                and _WEBCAM_PREVIEW.resolution == tuple(modules.globals.capture_resolution)
+                and not modules.globals.map_faces):
+            # Already live on this camera as asked (or a second click arrived
+            # while it was starting): show it rather than restart it.
+            _WEBCAM_PREVIEW.raise_()
+            _WEBCAM_PREVIEW.activateWindow()
+            return
         if _LIVE_MAPPER is not None and _LIVE_MAPPER.isVisible():
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
@@ -1099,12 +1218,24 @@ class MainWindow(QMainWindow):
             if modules.globals.source_path is None:
                 update_status("Please select a source image first")
                 return
-            from modules.face_analyser import get_face_analyser
-            from modules.processors.frame.face_swapper import get_face_swapper, get_occluders
-            get_face_analyser()
-            get_face_swapper()
+            from modules import face_analyser
+            from modules.processors.frame import face_swapper
+            if face_analyser.FACE_ANALYSER is None or face_swapper.FACE_SWAPPER is None:
+                update_status("Loading models, the first time takes up to a minute...")
+            try:
+                face_analyser.get_face_analyser()
+                if face_swapper.get_face_swapper() is None:
+                    return  # it said why
+                if modules.globals.occlusion_mask:
+                    face_swapper.get_occluders()
+            except Exception as error:
+                update_status(f"Live could not start: {error}")
+                return
+            # What runs, and on which hardware: the lines to send when asking for help.
+            notes = [face_swapper.STATUS_NOTES.get("swap")]
             if modules.globals.occlusion_mask:
-                get_occluders()
+                notes.append(face_swapper.STATUS_NOTES.get("mask"))
+            update_status(" | ".join(n for n in notes if n) or "Live")
             _open_webcam_preview(camera_index)
         else:
             modules.globals.source_target_map = []
@@ -1195,11 +1326,18 @@ class _CaptureWorker(QThread):
         self._stop = stop_event
 
     def run(self) -> None:
+        last_frame_at = time.monotonic()
         while not self._stop.is_set():
             ret, frame = self._cap.read()
             if not ret:
-                self._stop.set()
-                break
+                if time.monotonic() - last_frame_at > CAMERA_SILENCE_S:
+                    update_status("The camera stopped sending pictures. Is another app using it? "
+                                  "Click Live to try again.")
+                    self._stop.set()
+                    break
+                time.sleep(0.01)
+                continue
+            last_frame_at = time.monotonic()
             try:
                 self._queue.put_nowait(frame)
             except queue.Full:
@@ -1233,6 +1371,7 @@ class _ProcessingWorker(QThread):
         source_image = None
         last_source_path = None
         reported_source_error = None
+        reported_frame_error = None
         prev_time = time.time()
         fps_update_interval = 0.5
         frame_count = 0
@@ -1248,150 +1387,160 @@ class _ProcessingWorker(QThread):
             except queue.Empty:
                 continue
 
-            temp_frame = frame
-            if modules.globals.live_mirror:
-                temp_frame = gpu_flip(temp_frame, 1)
+            try:
+                temp_frame = frame
+                if modules.globals.live_mirror:
+                    temp_frame = gpu_flip(temp_frame, 1)
 
-            if not modules.globals.map_faces:
-                source_path = modules.globals.source_path
-                if not source_path:
-                    # Clearing the selection also invalidates cached and
-                    # in-flight swaps before processing another frame.
-                    source_image = None
-                    last_source_path = None
-                    reported_source_error = None
-                    if async_swapper is not None:
-                        async_swapper.clear()
-                elif source_path != last_source_path:
-                    source_frame = imread_unicode(source_path)
-                    if source_frame is None:
-                        # Clear the cached path along with the image. It keeps
-                        # a source that is only transiently unreadable (still
-                        # being written, on a volume that just went away) from
-                        # being given up on, and it keeps a bad pick from
-                        # sticking: with the path cached, A -> unreadable B -> A
-                        # never reloaded A, so swapping stayed off. Retrying
-                        # every frame is cheap; the message is reported once per
-                        # path so it cannot flood the status line.
+                if not modules.globals.map_faces:
+                    source_path = modules.globals.source_path
+                    if not source_path:
+                        # Clearing the selection also invalidates cached and
+                        # in-flight swaps before processing another frame.
                         source_image = None
                         last_source_path = None
-                        if reported_source_error != source_path:
-                            reported_source_error = source_path
-                            update_status(
-                                f"Could not read source image: {source_path}"
-                            )
-                    else:
-                        last_source_path = source_path
                         reported_source_error = None
-                        source_image = get_one_face(source_frame)
+                        if async_swapper is not None:
+                            async_swapper.clear()
+                    elif source_path != last_source_path:
+                        source_frame = imread_unicode(source_path)
+                        if source_frame is None:
+                            # Clear the cached path along with the image. It keeps
+                            # a source that is only transiently unreadable (still
+                            # being written, on a volume that just went away) from
+                            # being given up on, and it keeps a bad pick from
+                            # sticking: with the path cached, A -> unreadable B -> A
+                            # never reloaded A, so swapping stayed off. Retrying
+                            # every frame is cheap; the message is reported once per
+                            # path so it cannot flood the status line.
+                            source_image = None
+                            last_source_path = None
+                            if reported_source_error != source_path:
+                                reported_source_error = source_path
+                                update_status(
+                                    f"Could not read source image: {source_path}"
+                                )
+                        else:
+                            last_source_path = source_path
+                            reported_source_error = None
+                            source_image = get_one_face(source_frame)
 
-                det_count += 1
-                if det_count % det_interval == 0:
-                    if modules.globals.many_faces:
-                        cached_target_face = None
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
-                    else:
-                        detected_face = detect_one_face_fast(temp_frame)
-                        if detected_face is not None:
-                            cached_target_face = detected_face
-                            face_seen_at = time.monotonic()
-                        elif (
-                            not modules.globals.occlusion_mask
-                            or not occlusion_mask_ready()
-                            or time.monotonic() - face_seen_at > OCCLUDED_FACE_HOLD_S
-                        ):
+                    det_count += 1
+                    if det_count % det_interval == 0:
+                        if modules.globals.many_faces:
                             cached_target_face = None
-                        cached_many_faces = None
-
-                cached_faces = None
-                if cached_many_faces:
-                    cached_faces = cached_many_faces
-                elif cached_target_face is not None:
-                    cached_faces = [cached_target_face]
-
-                # Fast detection skips the 2d106 landmark model, but the mouth
-                # mask needs it. Attach landmarks on demand (computed once per
-                # detection cycle — the helper no-ops if already present).
-                if modules.globals.mouth_mask and cached_faces:
-                    ensure_landmarks(temp_frame, cached_faces)
-
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
-                        if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
-                    elif fp.NAME == "DLC.FACE-SWAPPER":
-                        swapped_bboxes = []
-                        if modules.globals.many_faces and cached_many_faces:
-                            result = temp_frame.copy()
-                            for t_face in cached_many_faces:
-                                result = fp.swap_face(source_image, t_face, result)
-                                if hasattr(t_face, "bbox") and t_face.bbox is not None:
-                                    swapped_bboxes.append(t_face.bbox.astype(int))
-                            temp_frame = result
-                        elif cached_target_face is not None:
-                            if modules.globals.live_async_swap:
-                                if async_swapper is None:
-                                    async_swapper = fp.AsyncLiveSwapper()
-                                temp_frame = async_swapper.swap(
-                                    source_image, cached_target_face, temp_frame
-                                )
-                            else:
-                                temp_frame = fp.swap_face(
-                                    source_image, cached_target_face, temp_frame
-                                )
-                            if (
-                                hasattr(cached_target_face, "bbox")
-                                and cached_target_face.bbox is not None
+                            cached_many_faces = detect_many_faces_fast(temp_frame)
+                        else:
+                            detected_face = detect_one_face_fast(temp_frame)
+                            if detected_face is not None:
+                                cached_target_face = detected_face
+                                face_seen_at = time.monotonic()
+                            elif (
+                                not modules.globals.occlusion_mask
+                                or not occlusion_mask_ready()
+                                or time.monotonic() - face_seen_at > OCCLUDED_FACE_HOLD_S
                             ):
-                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                        temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
-                    else:
-                        temp_frame = fp.process_frame(source_image, temp_frame)
+                                cached_target_face = None
+                            cached_many_faces = None
 
-                # Once the face has been gone for a while, or async swap is
-                # switched off, the last async result is stale.
-                if cached_target_face is not None:
-                    face_lost_at = None
-                elif face_lost_at is None:
-                    face_lost_at = time.monotonic()
-                if async_swapper is not None and (
-                    not modules.globals.live_async_swap
-                    or (
-                        face_lost_at is not None
-                        and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
-                    )
-                ):
-                    async_swapper.clear()
-            else:
-                modules.globals.target_path = None
-                # Single-face state goes stale while map-faces runs: resume
-                # from a fresh detection and a fresh async result.
-                cached_target_face = None
-                cached_many_faces = None
-                if async_swapper is not None:
-                    async_swapper.clear()
-                for fp in frame_processors:
-                    if fp.NAME == "DLC.FACE-ENHANCER":
-                        if modules.globals.fp_ui["face_enhancer"]:
+                    cached_faces = None
+                    if cached_many_faces:
+                        cached_faces = cached_many_faces
+                    elif cached_target_face is not None:
+                        cached_faces = [cached_target_face]
+
+                    # Fast detection skips the 2d106 landmark model, but the mouth
+                    # mask needs it. Attach landmarks on demand (computed once per
+                    # detection cycle — the helper no-ops if already present).
+                    if modules.globals.mouth_mask and cached_faces:
+                        ensure_landmarks(temp_frame, cached_faces)
+
+                    for fp in frame_processors:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
+                            if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+                                temp_frame = fp.process_frame(
+                                    None, temp_frame, detected_faces=cached_faces
+                                )
+                        elif fp.NAME == "DLC.FACE-SWAPPER":
+                            swapped_bboxes = []
+                            if modules.globals.many_faces and cached_many_faces:
+                                result = temp_frame.copy()
+                                for t_face in cached_many_faces:
+                                    result = fp.swap_face(source_image, t_face, result)
+                                    if hasattr(t_face, "bbox") and t_face.bbox is not None:
+                                        swapped_bboxes.append(t_face.bbox.astype(int))
+                                temp_frame = result
+                            elif cached_target_face is not None:
+                                if modules.globals.live_async_swap:
+                                    if async_swapper is None:
+                                        async_swapper = fp.AsyncLiveSwapper()
+                                    temp_frame = async_swapper.swap(
+                                        source_image, cached_target_face, temp_frame
+                                    )
+                                else:
+                                    temp_frame = fp.swap_face(
+                                        source_image, cached_target_face, temp_frame
+                                    )
+                                if (
+                                    hasattr(cached_target_face, "bbox")
+                                    and cached_target_face.bbox is not None
+                                ):
+                                    swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                            temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
+                        else:
+                            temp_frame = fp.process_frame(source_image, temp_frame)
+
+                    # Once the face has been gone for a while, or async swap is
+                    # switched off, the last async result is stale.
+                    if cached_target_face is not None:
+                        face_lost_at = None
+                    elif face_lost_at is None:
+                        face_lost_at = time.monotonic()
+                    if async_swapper is not None and (
+                        not modules.globals.live_async_swap
+                        or (
+                            face_lost_at is not None
+                            and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
+                        )
+                    ):
+                        async_swapper.clear()
+                else:
+                    modules.globals.target_path = None
+                    # Single-face state goes stale while map-faces runs: resume
+                    # from a fresh detection and a fresh async result.
+                    cached_target_face = None
+                    cached_many_faces = None
+                    if async_swapper is not None:
+                        async_swapper.clear()
+                    for fp in frame_processors:
+                        if fp.NAME == "DLC.FACE-ENHANCER":
+                            if modules.globals.fp_ui["face_enhancer"]:
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
+                            fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
+                            if modules.globals.fp_ui.get(fp_key, False):
+                                temp_frame = fp.process_frame_v2(temp_frame)
+                        else:
                             temp_frame = fp.process_frame_v2(temp_frame)
-                    elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
-                        fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
-                        if modules.globals.fp_ui.get(fp_key, False):
-                            temp_frame = fp.process_frame_v2(temp_frame)
-                    else:
-                        temp_frame = fp.process_frame_v2(temp_frame)
+            except Exception as error:
+                # One bad step must not end this thread: that froze the
+                # preview and the virtual camera on their last frame, with
+                # nothing on the status line. Show the camera frame instead.
+                temp_frame = frame
+                if repr(error) != reported_frame_error:
+                    reported_frame_error = repr(error)
+                    traceback.print_exc()
+                    update_status(f"Live: {error} (showing the camera without it; details in the console)")
 
             current_time = time.time()
             frame_count += 1
@@ -1451,6 +1600,8 @@ class _ProcessingWorker(QThread):
 class WebcamPreviewWindow(QWidget):
     def __init__(self, camera_index: int):
         super().__init__()
+        self.camera_index = camera_index
+        self.resolution = tuple(modules.globals.capture_resolution)
         self.setWindowTitle("Live Preview")
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
         layout = QVBoxLayout(self)
@@ -1460,10 +1611,15 @@ class WebcamPreviewWindow(QWidget):
         self._image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self._image_label, 1)
 
-        self._cap = VideoCapturer(camera_index)
+        try:
+            self._cap = VideoCapturer(camera_index)
+        except Exception as error:  # Windows: the camera was unplugged since the list was made
+            update_status(f"Camera not found ({error}). Plug it in and restart the app.")
+            QTimer.singleShot(0, self.close)
+            return
         req_w, req_h = modules.globals.capture_resolution
         if not self._cap.start(req_w, req_h, 60):
-            update_status("Failed to start camera")
+            update_status("Could not start the camera. Is another app using it?")
             QTimer.singleShot(0, self.close)
             return
 

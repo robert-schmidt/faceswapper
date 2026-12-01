@@ -301,22 +301,29 @@ def conditional_download(download_directory_path: str, urls: List[str]) -> None:
 
             # Verified TLS on every platform; never disable verification here —
             # model files are executed by the ONNX runtime (#1890).
-            response = urllib.request.urlopen(request, context=_ssl_context())
-            total = int(response.headers.get("Content-Length", 0))
-            with tqdm(
-                total=total,
-                desc="Downloading",
-                unit="B",
-                unit_scale=True,
-                unit_divisor=1024,
-            ) as progress:
-                with open(download_file_path, "wb") as f:
-                    while True:
-                        buffer = response.read(8192)
-                        if not buffer:
-                            break
-                        f.write(buffer)
-                        progress.update(len(buffer))
+            # The timeout ends a stalled download (Live waits for it); the .part
+            # name keeps a cut-off one from being taken for the model next time.
+            partial = download_file_path + ".part"
+            with urllib.request.urlopen(request, context=_ssl_context(), timeout=60) as response:
+                total = int(response.headers.get("Content-Length", 0))
+                with tqdm(
+                    total=total,
+                    desc="Downloading",
+                    unit="B",
+                    unit_scale=True,
+                    unit_divisor=1024,
+                ) as progress:
+                    with open(partial, "wb") as f:
+                        while True:
+                            buffer = response.read(8192)
+                            if not buffer:
+                                break
+                            f.write(buffer)
+                            progress.update(len(buffer))
+            if total and os.path.getsize(partial) != total:
+                os.remove(partial)
+                raise OSError(f"the download of {os.path.basename(url)} was cut off")
+            os.replace(partial, download_file_path)
 
 
 def resolve_relative_path(path: str) -> str:

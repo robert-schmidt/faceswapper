@@ -78,6 +78,14 @@ class VideoCapturer:
 
             if not self.cap or not self.cap.isOpened():
                 raise RuntimeError("Failed to open camera")
+            # Some cameras open but never deliver a picture (in use elsewhere,
+            # privacy shutter on some laptops): fail here, not with a blank Live.
+            # Some need a moment after opening, so allow it two seconds.
+            deadline = time.monotonic() + 2.0
+            while not self.cap.read()[0]:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("The camera opened but sends no pictures")
+                time.sleep(0.05)
 
             # Belt-and-braces: also set via cap.set() for backends that honor
             # post-open changes (MSMF, V4L2). DSHOW ignores these, but the
