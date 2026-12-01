@@ -35,11 +35,16 @@ CHUNK_SIZE = 1024 * 256
 def _ssl_context() -> ssl.SSLContext:
     """TLS context for model downloads.
 
-    Always verifies certificates against the certifi CA bundle, on every
-    platform. Previously macOS used an unverified context, which let a
-    network-position attacker substitute model files in transit (#1890).
+    Always verifies certificates, on every platform. Previously macOS used an
+    unverified context, which let a network-position attacker substitute model
+    files in transit (#1890). It trusts the system's certificates and certifi's
+    bundle: certifi alone rejects every download behind antivirus HTTPS scanning
+    or a company proxy, whose root is only in the Windows store; the system
+    store alone is empty in some macOS Python builds.
     """
-    return ssl.create_default_context(cafile=certifi.where())
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 def _lock_for(key: str) -> threading.Lock:
@@ -136,6 +141,14 @@ def _download(name: str, url: str, target: str, size: Optional[int]) -> bool:
     return True
 
 
+def download_note(name: str) -> Optional[str]:
+    """What to tell the user before `name` is downloaded, or None if it's here."""
+    if is_present(name):
+        return None
+    size = expected_size(name)
+    return f"Downloading {name}" + (f" ({size / 1e6:.0f} MB)" if size else "") + ", please wait..."
+
+
 def ensure_model(
     name: str, quiet: bool = False, dest_dir: Optional[str] = None
 ) -> Optional[str]:
@@ -163,8 +176,13 @@ def ensure_any(names: List[str]) -> Optional[str]:
     return None
 
 
+# The face analyser loads only these (detection, recognition, landmark_2d_106);
+# insightface skips what is missing, so 1k3d68 (144 MB) and genderage are not fetched.
+INSIGHTFACE_USED = ("det_10g.onnx", "w600k_r50.onnx", "2d106det.onnx")
+
+
 def ensure_insightface_pack(name: str = "buffalo_l") -> bool:
-    members = [n for n in MODEL_SIZES if n.startswith(f"{name}/")]
+    members = [n for n in MODEL_SIZES if n.startswith(f"{name}/") and n.endswith(INSIGHTFACE_USED)]
     if not members:
         return False
 
@@ -178,5 +196,6 @@ def ensure_insightface_pack(name: str = "buffalo_l") -> bool:
         if ensure_model(member, quiet=True, dest_dir=dest_dir) is None:
             ok = False
     if not ok:
-        print(f"[DLC.MODELS] Could not pre-fill '{name}'; insightface will retry.")
+        # insightface does not retry: it skips a pack whose folder exists.
+        print(f"[DLC.MODELS] Could not download the insightface pack '{name}'.")
     return ok

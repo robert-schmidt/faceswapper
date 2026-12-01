@@ -5,6 +5,24 @@ import unittest
 from unittest.mock import patch
 
 
+_SAVED_MODULES = {}
+
+
+def setUpModule():
+    _SAVED_MODULES.update(sys.modules)
+
+
+def tearDownModule():
+    # The stubs below replace real modules; later test files need those back.
+    for name in [name for name in sys.modules if name not in _SAVED_MODULES]:
+        del sys.modules[name]
+    sys.modules.update(_SAVED_MODULES)
+    # `from modules import x` reads the package attribute, which the reimport moved.
+    for name, module in _SAVED_MODULES.items():
+        if name.startswith("modules."):
+            setattr(sys.modules["modules"], name.split(".", 1)[1], module)
+
+
 def _install_import_stubs():
     sys.modules.setdefault(
         "insightface",

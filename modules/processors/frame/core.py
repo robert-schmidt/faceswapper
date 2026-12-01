@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import importlib
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
@@ -302,12 +303,16 @@ def _run_pipe_pipeline(
 
     reader = None
     writer = None
+    # ffmpeg's messages go to a file, not a pipe: nothing reads a pipe while
+    # frames flow, and once it is full (a damaged video makes the decoder log
+    # an error per frame) ffmpeg waits, and this loop waits for it, for ever.
+    writer_log = tempfile.TemporaryFile()
     try:
         reader = subprocess.Popen(
-            reader_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            reader_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         writer = subprocess.Popen(
-            writer_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+            writer_cmd, stdin=subprocess.PIPE, stderr=writer_log,
         )
     except Exception as e:
         print(f"[DLC.CORE] Failed to start FFmpeg pipes: {e}")
@@ -317,6 +322,7 @@ def _run_pipe_pipeline(
                     proc.kill()
                 except Exception:
                     pass
+        writer_log.close()
         return False
 
     processed_count = 0
@@ -385,7 +391,8 @@ def _run_pipe_pipeline(
         reader.wait()
 
         if writer.returncode != 0:
-            stderr_out = writer.stderr.read().decode(errors='ignore').strip()
+            writer_log.seek(0)
+            stderr_out = writer_log.read().decode(errors='ignore').strip()
             if stderr_out:
                 print(f"[DLC.CORE] FFmpeg encoder error: {stderr_out}")
             return False
@@ -405,3 +412,4 @@ def _run_pipe_pipeline(
                     proc.kill()
                 except Exception:
                     pass
+        writer_log.close()

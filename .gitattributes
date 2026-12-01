@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# cmd.exe wants CRLF in batch files, also in a ZIP download.
+*.bat text eol=crlf

@@ -73,10 +73,12 @@ class ChoiceTest(unittest.TestCase):
         inswapper = SimpleNamespace(session=None)
         candidate = face_swapper._Swapper256("hyperswap_1a_256", SimpleNamespace(get_providers=lambda: ["CoreMLExecutionProvider"]))
         with patch.object(face_swapper, "SWAPPER_NAME", asked), \
+             patch.object(face_swapper.modules.globals, "swap_model", "auto"), \
+             patch.object(face_swapper, "_ensure_swapper_256", side_effect=AssertionError("downloaded while loading")), \
              patch.object(face_swapper, "_session_pass_ms", lambda s: ms if s is candidate.session else base), \
              patch.object(face_swapper, "_load_swapper_256",
                           (lambda _n: candidate) if loads else (lambda _n: (_ for _ in ()).throw(ValueError("bad file")))):
-            model, said = face_swapper._prefer_256(inswapper)
+            model, said = face_swapper._prefer_256(inswapper, face_swapper._wanted_model())
         self.assertIn("Face swap model: " + ((asked or "hyperswap_1a_256") if model is candidate else "inswapper_128"), said)
         return model is candidate
 
@@ -96,7 +98,7 @@ class ChoiceTest(unittest.TestCase):
         inswapper = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]))
         candidate, during, said = object(), [], []
 
-        def prefer(model):
+        def prefer(model, wanted):
             during.append(face_swapper.FACE_SWAPPER)  # what lock-free readers see meanwhile
             return candidate, "Face swap model: x"
         with tempfile.TemporaryDirectory() as folder, \
@@ -113,6 +115,9 @@ class ChoiceTest(unittest.TestCase):
             self.assertIs(face_swapper.get_face_swapper(), candidate)
         self.assertEqual(during, [None])
         self.assertEqual(said[-1], ("Face swap model: x", False))
+        # Every message, not only the last: one said under the lock hung the app
+        # when a second Live click came in while the models loaded.
+        self.assertEqual([text for text, locked in said if locked], [])
 
 
 if __name__ == "__main__":
