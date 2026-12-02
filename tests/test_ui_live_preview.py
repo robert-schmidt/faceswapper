@@ -171,7 +171,7 @@ class SourceReloadTest(unittest.TestCase):
                 loaded = []
                 calls = []
 
-                def load_source(_frame):
+                def load_source(_path):
                     source = object()
                     loaded.append(source)
                     return source
@@ -208,9 +208,8 @@ class SourceReloadTest(unittest.TestCase):
 
                 with patch.multiple(
                     modules.globals, map_faces=False, many_faces=False,
-                    mouth_mask=False, source_path="A", live_async_swap=async_enabled,
-                ), patch.object(ui, "imread_unicode", lambda *_a, **_kw: _frame()), \
-                     patch.object(ui, "get_one_face", load_source), \
+                    mouth_mask=False, source_path="A", source_paths=[], live_async_swap=async_enabled,
+                ), patch.object(ui, "get_source_face", load_source), \
                      patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
                      patch.object(ui, "detect_one_face_fast", lambda *_: object()):
                     worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
@@ -239,10 +238,10 @@ class SourceReloadTest(unittest.TestCase):
         reads = []
         lock = threading.Lock()
 
-        def fake_imread(path, *_a, **_kw):
+        def fake_source_face(path):
             with lock:
                 reads.append(path)
-            return None if path == "B" else _frame()
+            return None if path == "B" else object()
 
         capture_q = queue.Queue(maxsize=2)
         processed_q = queue.Queue(maxsize=2)
@@ -270,8 +269,8 @@ class SourceReloadTest(unittest.TestCase):
                 time.sleep(0.01)
             return False
 
-        with patch.object(ui, "imread_unicode", fake_imread), \
-             patch.object(ui, "get_one_face", lambda *_: object()), \
+        with patch.object(ui, "get_source_face", fake_source_face), \
+             patch.object(modules.globals, "source_paths", []), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: []), \
              patch.object(ui, "detect_one_face_fast", lambda *_: None), \
              patch.object(ui, "detect_many_faces_fast", lambda *_: None), \

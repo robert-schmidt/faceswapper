@@ -20,6 +20,11 @@ simple_map: Dict[str, Any] = {}             # Stores simplified map (embeddings/
 
 # Paths
 source_path: str | None = None
+# Every photo picked as the source, source_path first. Several photos of one
+# person give one averaged face (face_analyser.get_source_face). Ignored once
+# source_path no longer is its first entry, so code that sets only source_path
+# keeps working.
+source_paths: List[str] = []
 target_path: str | None = None
 output_path: str | None = None
 

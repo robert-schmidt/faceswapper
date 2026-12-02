@@ -513,11 +513,12 @@ class SwapModelMenuTest(unittest.TestCase):
         import modules.globals
         from modules.processors.frame import face_swapper
         loading, finish, locked_during_download = threading.Event(), threading.Event(), []
+        new_model = face_swapper._Swapper256("hyperswap_1b_256", None)
 
         def load(said, wanted):
             loading.set()
             finish.wait(5)
-            return "new model"
+            return new_model
 
         with patch.object(face_swapper, "FACE_SWAPPER", "old model"), \
              patch.object(face_swapper, "_LOADED_FOR", ""), \
@@ -532,9 +533,10 @@ class SwapModelMenuTest(unittest.TestCase):
             self.assertEqual(face_swapper.get_face_swapper(), "old model")  # at once, not after the load
             finish.set()
             switch.join(5)
-            self.assertEqual(face_swapper.get_face_swapper(), "new model")
-            face_swapper.switch_face_swapper()  # picked again: already loaded, nothing to do
-            self.assertEqual(face_swapper.get_face_swapper(), "new model")
+            self.assertIs(face_swapper.get_face_swapper(), new_model)
+            with patch.object(face_swapper, "_load_face_swapper", side_effect=AssertionError("loaded again")):
+                face_swapper.switch_face_swapper()  # picked again: already loaded, nothing to do
+            self.assertIs(face_swapper.get_face_swapper(), new_model)
         self.assertEqual(locked_during_download, [("hyperswap_1b_256", False)] * 2)  # downloads never hold the lock
 
     def test_a_pick_overtaken_by_a_newer_one_leaves_the_load_to_it(self):
@@ -554,6 +556,29 @@ class SwapModelMenuTest(unittest.TestCase):
              patch.object(face_swapper, "_load_face_swapper", side_effect=AssertionError("loaded another pick")):
             face_swapper.switch_face_swapper()
             self.assertEqual(face_swapper._LOADED_FOR, "")
+
+    def test_a_model_that_fell_back_to_inswapper_is_tried_again(self):
+        # Offline at start, hyperswap fell back to inswapper_128 but was recorded
+        # as loaded: picking it after the download skipped the load and repeated
+        # "could not be downloaded". Auto (inswapper_128) then reloaded for nothing.
+        import modules.globals
+        from modules.processors.frame import face_swapper
+        inswapper, hyper = object(), face_swapper._Swapper256("hyperswap_1a_256", None)
+        loads = [inswapper, hyper]
+        with patch.object(face_swapper, "FACE_SWAPPER", None), \
+             patch.object(face_swapper, "_LOADED_FOR", None), \
+             patch.object(face_swapper, "SWAPPER_NAME", ""), \
+             patch.object(modules.globals, "swap_model", "hyperswap_1a_256"), \
+             patch.object(face_swapper, "_ensure_swapper_256", return_value=True), \
+             patch.object(face_swapper, "_load_face_swapper", lambda said, wanted: loads.pop(0)), \
+             patch.object(face_swapper, "update_status"):
+            self.assertIs(face_swapper.get_face_swapper(), inswapper)  # the fallback
+            modules.globals.swap_model = "auto"
+            face_swapper.switch_face_swapper()  # Auto is inswapper_128, which runs: no load
+            self.assertEqual(loads, [hyper])
+            modules.globals.swap_model = "hyperswap_1a_256"
+            face_swapper.switch_face_swapper()  # picked again once it can load
+            self.assertIs(face_swapper.get_face_swapper(), hyper)
 
     def test_two_switches_to_one_model_download_it_once(self):
         import tempfile

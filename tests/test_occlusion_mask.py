@@ -73,9 +73,11 @@ class PasteBackOcclusionTest(unittest.TestCase):
         mask[:, :64] = 0  # left half of the face is covered
 
         with patch.object(modules.globals, "occlusion_mask", True), \
+             patch.object(face_swapper, "COLOR_MATCH", False), \
              patch.object(face_swapper, "occlusion_alpha", lambda *_: mask):
             out = face_swapper._fast_paste_back(frame.copy(), fake, fake, M)
-        with patch.object(modules.globals, "occlusion_mask", False):
+        with patch.object(modules.globals, "occlusion_mask", False), \
+             patch.object(face_swapper, "COLOR_MATCH", False):
             plain = face_swapper._fast_paste_back(frame.copy(), fake, fake, M)
 
         self.assertTrue((out[40:160, 40:95] == 10).all())    # covered: untouched
@@ -119,6 +121,7 @@ class MaskRunsBesideTheSwapTest(unittest.TestCase):
                  patch.object(modules.globals, "poisson_blend", False), \
                  patch.object(face_swapper, "_OCCLUDERS", [object()]), \
                  patch.object(face_swapper, "_HAS_TORCH_CUDA", False), \
+                 patch.object(face_swapper, "COLOR_MATCH", False), \
                  patch.object(face_swapper, "get_face_swapper", lambda: _Swapper()), \
                  patch.object(face_swapper, "occlusion_alpha", alpha):
                 return face_swapper.swap_face(source, target, frame)
@@ -152,6 +155,7 @@ class SwapSharpenTest(unittest.TestCase):
 
         def steepest_step(strength):
             with patch.object(modules.globals, "occlusion_mask", False), \
+                 patch.object(face_swapper, "COLOR_MATCH", False), \
                  patch.object(face_swapper, "SWAP_SHARPEN", strength):
                 out = face_swapper._fast_paste_back(frame.copy(), fake, fake, M)
             row = out[100, 70:130, 0].astype(int)
@@ -237,7 +241,7 @@ class EnhancerOcclusionTest(unittest.TestCase):
 
 class OcclusionAlphaTest(unittest.TestCase):
     def test_thin_occluder_keeps_the_face_next_to_it(self):
-        """Tight feather beside a finger, wide feather along the face contour."""
+        """Tight feather beside a finger and along the face contour."""
         model_mask = np.zeros((256, 256), dtype=np.float32)
         model_mask[40:216, 40:216] = 1.0   # face: 20..108 at 128px
         model_mask[:, 120:136] = 0.0       # finger across it: columns 60..68
@@ -257,7 +261,8 @@ class OcclusionAlphaTest(unittest.TestCase):
 
         self.assertTrue((alpha[30:98, 60:68] == 0).all())   # finger: original
         self.assertGreater(int(alpha[64, 54]), 200)          # 6px beside it: swapped
-        self.assertLess(int(alpha[64, 22]), 128)             # just inside the contour: fading
+        self.assertLess(int(alpha[64, 20]), 128)             # at the contour: fading,
+        self.assertGreater(int(alpha[64, 24]), 200)          # 4px inside it: swapped
         self.assertEqual(big.shape, (512, 512))              # enhancer-sized crop
         self.assertTrue((big[130:380, 244:268] == 0).all())
 

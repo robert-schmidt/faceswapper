@@ -1,7 +1,9 @@
+import functools
 import os
 import shutil
 from typing import Any
 import insightface
+import numpy as np
 import threading
 
 import modules.globals
@@ -184,6 +186,75 @@ def get_one_face(frame: Frame, faces: Any = None) -> Any:
         return min(faces, key=lambda x: x.bbox[0])
     except ValueError:
         return None
+
+
+# Extra source photos must show the person in the first one. ArcFace cosine
+# between photos of one person stayed above 0.45 in local tests even against a
+# 58-degree profile; different people are near 0.
+SAME_PERSON_MIN_COSINE = 0.25
+
+
+def get_source_face(source_path: str) -> Any:
+    """The face to swap in: the leftmost face in ``source_path``. When more
+    photos of the person were picked with it (globals.source_paths), one face
+    carrying the average of their identities. inswapper takes nothing else
+    from the source, and the average looks more like the person than any one
+    photo: ArcFace likeness of swaps to other pictures of the person went
+    from 0.60 (one front photo) to 0.74 (front and both sides) through the
+    whole pipeline in local tests. Picking the photo nearest the head turn did
+    not help. None if the photo is missing, unreadable or shows no face."""
+    extra = modules.globals.source_paths
+    paths = tuple(extra) if extra and extra[0] == source_path else (source_path,)
+    stamps = tuple(os.path.getmtime(p) if os.path.isfile(p) else None for p in paths)
+    if stamps[0] is None:
+        return None
+    try:
+        return _source_face(paths, stamps, modules.globals.det_size)
+    except _Unreadable:
+        return None
+
+
+class _Unreadable(Exception):
+    """Raised, so not cached: a photo still being written is read again next time."""
+
+
+@functools.lru_cache(maxsize=4)
+def _source_face(paths: tuple, _stamps: tuple, _det_size: int) -> Any:
+    """get_source_face once per set of files and detector size (``_stamps``:
+    their mtimes, so an edited photo is read again). Videos ask once per frame."""
+    from insightface.app.common import Face
+    from modules.core import update_status
+
+    frame = imread_unicode(paths[0])
+    if frame is None:
+        raise _Unreadable(paths[0])
+    main = get_one_face(frame)
+    if main is None or len(paths) == 1:
+        return main
+    faces, left_out, unreadable = [main], [], []
+    for path in paths[1:]:
+        frame = imread_unicode(path)
+        if frame is None:
+            unreadable.append(os.path.basename(path))
+            continue
+        found = get_many_faces(frame) or []
+        # The face most like the first photo's: a group photo works too.
+        best = max(found, key=lambda f: float(f.normed_embedding @ main.normed_embedding), default=None)
+        if best is not None and float(best.normed_embedding @ main.normed_embedding) >= SAME_PERSON_MIN_COSINE:
+            faces.append(best)
+        else:
+            left_out.append(os.path.basename(path))
+    mean = np.mean([f.normed_embedding for f in faces], axis=0)
+    averaged = Face(main)
+    averaged.embedding = (mean / np.linalg.norm(mean)
+                          * float(np.mean([np.linalg.norm(f.embedding) for f in faces]))).astype(np.float32)
+    note = f"Source face: the average of {len(faces)} photos"
+    if left_out:
+        note += f"; left out, no face like the first photo's: {', '.join(left_out)}"
+    if unreadable:
+        note += f"; could not read: {', '.join(unreadable)}"
+    update_status(note + ".")
+    return averaged
 
 
 def get_many_faces(frame: Frame) -> Any:

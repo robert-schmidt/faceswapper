@@ -1,4 +1,4 @@
-"""End-to-end check with the real models (first run downloads about 1.5 GB).
+"""End-to-end check with the real models (first run downloads about 1 GB).
 
 Swaps a face that has an object over the mouth and checks that the occlusion
 mask leaves the object alone while the rest of the face is still swapped.

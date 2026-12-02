@@ -63,6 +63,7 @@ from modules.face_analyser import (
     detect_one_face_fast,
     ensure_landmarks,
     get_one_face,
+    get_source_face,
     get_unique_faces_from_target_image,
     get_unique_faces_from_target_video,
     has_valid_map,
@@ -632,7 +633,9 @@ class MainWindow(QMainWindow):
         src_row = QHBoxLayout()
         self.btn_select_source = QPushButton(_("Select a face"))
         self.btn_select_source.setToolTip(
-            _("Choose the source face image to swap onto the target")
+            _("Choose the source face image to swap onto the target. "
+              "Pick several photos of the same person (front, turned left and right) "
+              "for a closer likeness: their faces are averaged.")
         )
         self.btn_select_source.clicked.connect(self._on_select_source)
         self.btn_random_face = QPushButton("🔄")
@@ -756,9 +759,9 @@ class MainWindow(QMainWindow):
         self.cb_swap_model.currentIndexChanged.connect(
             lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
         self.cb_swap_model.setToolTip(_(
-            "inswapper_128: the original model. hyperswap_1a_256 / 1b: sharper (256 px), "
-            "a different look. alphaface_256: most natural close-ups, about 6x slower. "
-            "Auto: hyperswap_1a_256 where it is about as fast as inswapper_128, else inswapper_128."))
+            "Auto and inswapper_128: the original model, drawn at 256 px on close faces where "
+            "the hardware is fast enough. hyperswap_1a_256 / 1b: 256 px, a different look. "
+            "alphaface_256: most natural close-ups, about 6x slower."))
         grid.addWidget(self.cb_swap_model, enhancer_row + 1, 1, 1, 2)
 
         return card
@@ -961,17 +964,24 @@ class MainWindow(QMainWindow):
         global _RECENT_SOURCE_DIR
         if _PREVIEW is not None:
             _PREVIEW.hide()
-        path, _filter = QFileDialog.getOpenFileName(
+        # Several photos of one person (front, turned left and right) may be
+        # picked at once: their faces are averaged (face_analyser.get_source_face).
+        paths, _filter = QFileDialog.getOpenFileNames(
             self, _("select an source image"),
             _RECENT_SOURCE_DIR or "",
             _IMAGE_FILE_FILTER,
         )
-        if path and is_image(path):
+        images = [p for p in paths if is_image(p)]
+        if images:
+            path = images[0]
             modules.globals.source_path = path
+            modules.globals.source_paths = images
             _RECENT_SOURCE_DIR = os.path.dirname(path)
             self.source_label.setPixmap(render_image_preview(path, (200, 200)))
             self.source_label.setText("")
-        elif not path:
+            if len(images) > 1:
+                self.set_status(_("{n} source photos: their faces are averaged into one.").format(n=len(images)))
+        elif not paths:
             return
         else:
             modules.globals.source_path = None
@@ -1081,10 +1091,11 @@ class MainWindow(QMainWindow):
         save_switch_states()
 
     def _on_swap_model_change(self, name: str) -> None:
-        from modules.processors.frame.face_swapper import switch_face_swapper
+        from modules.processors.frame.face_swapper import SWAPPER_256, SWAPPER_AUTO, _wanted_model, switch_face_swapper
         modules.globals.swap_model = name
         save_switch_states()
-        update_status(f"Swap model: {name}. Loading it (a first use downloads 400 to 560 MB); "
+        download = " (a first use downloads 400 to 560 MB)" if (_wanted_model() or SWAPPER_AUTO) in SWAPPER_256 else ""
+        update_status(f"Swap model: {name}. Loading it{download}; "
                       "the current one keeps running until then...")
         # No Start until it is in place: a render would change model partway.
         self._switching = getattr(self, "_switching", 0) + 1
@@ -1299,9 +1310,10 @@ class PreviewWindow(QWidget):
                 f"Could not read source image: {modules.globals.source_path}"
             )
             return
+        source_face = get_source_face(modules.globals.source_path)
         from modules.processors.frame.core import get_frame_processors_modules as _gfpm
         for fp in _gfpm(modules.globals.frame_processors):
-            temp_frame = fp.process_frame(get_one_face(source_frame), temp_frame)
+            temp_frame = fp.process_frame(source_face, temp_frame)
         # Fit to current widget size while preserving aspect ratio.
         h, w = temp_frame.shape[:2]
         bound_w = min(PREVIEW_MAX_WIDTH, max(self.width(), PREVIEW_DEFAULT_WIDTH))
@@ -1362,14 +1374,15 @@ class _ProcessingWorker(QThread):
         self._fps = camera_fps
 
     def run(self) -> None:
-        from modules.processors.frame.face_swapper import occlusion_mask_ready
+        from modules.processors.frame.face_swapper import LIVE_THREAD, occlusion_mask_ready
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+        LIVE_THREAD.on = True  # swaps on this thread keep to Live's frame budget (face_swapper._boost)
         async_swapper = None
         face_lost_at = None
         face_seen_at = 0.0
         virtual_cam = None
         source_image = None
-        last_source_path = None
+        last_source_key = None
         reported_source_error = None
         reported_frame_error = None
         prev_time = time.time()
@@ -1394,36 +1407,36 @@ class _ProcessingWorker(QThread):
 
                 if not modules.globals.map_faces:
                     source_path = modules.globals.source_path
+                    source_key = (source_path, tuple(modules.globals.source_paths))
                     if not source_path:
                         # Clearing the selection also invalidates cached and
                         # in-flight swaps before processing another frame.
                         source_image = None
-                        last_source_path = None
+                        last_source_key = None
                         reported_source_error = None
                         if async_swapper is not None:
                             async_swapper.clear()
-                    elif source_path != last_source_path:
-                        source_frame = imread_unicode(source_path)
-                        if source_frame is None:
-                            # Clear the cached path along with the image. It keeps
+                    elif source_key != last_source_key:
+                        source_image = get_source_face(source_path)
+                        if source_image is None:
+                            # Clear the cached key along with the face. It keeps
                             # a source that is only transiently unreadable (still
                             # being written, on a volume that just went away) from
                             # being given up on, and it keeps a bad pick from
-                            # sticking: with the path cached, A -> unreadable B -> A
+                            # sticking: with the key cached, A -> unreadable B -> A
                             # never reloaded A, so swapping stayed off. Retrying
-                            # every frame is cheap; the message is reported once per
-                            # path so it cannot flood the status line.
-                            source_image = None
-                            last_source_path = None
+                            # every frame is cheap (get_source_face caches by file
+                            # time); the message is reported once per path so it
+                            # cannot flood the status line.
+                            last_source_key = None
                             if reported_source_error != source_path:
                                 reported_source_error = source_path
                                 update_status(
-                                    f"Could not read source image: {source_path}"
+                                    f"Could not read a face from the source image: {source_path}"
                                 )
                         else:
-                            last_source_path = source_path
+                            last_source_key = source_key
                             reported_source_error = None
-                            source_image = get_one_face(source_frame)
 
                     det_count += 1
                     if det_count % det_interval == 0:

@@ -70,7 +70,7 @@ class Swapper256InputsTest(unittest.TestCase):
 
 class ChoiceTest(unittest.TestCase):
     def choose(self, asked, ms, base, loads=True):
-        inswapper = SimpleNamespace(session=None)
+        inswapper = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CoreMLExecutionProvider"]))
         candidate = face_swapper._Swapper256("hyperswap_1a_256", SimpleNamespace(get_providers=lambda: ["CoreMLExecutionProvider"]))
         with patch.object(face_swapper, "SWAPPER_NAME", asked), \
              patch.object(face_swapper.modules.globals, "swap_model", "auto"), \
@@ -82,17 +82,20 @@ class ChoiceTest(unittest.TestCase):
         self.assertIn("Face swap model: " + ((asked or "hyperswap_1a_256") if model is candidate else "inswapper_128"), said)
         return model is candidate
 
-    def test_auto_takes_the_256_model_unless_it_is_clearly_slower(self):
-        self.assertTrue(self.choose("", ms=33, base=31))     # M2 Max, CoreML: about the same
-        self.assertTrue(self.choose("", ms=8, base=2))       # both tiny next to a frame
-        self.assertFalse(self.choose("", ms=100, base=31))   # clearly slower: keep inswapper
+    def test_auto_is_inswapper_128_and_loads_no_other_model(self):
+        inswapper = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"]))
+        with patch.object(face_swapper, "_load_swapper_256", side_effect=AssertionError("loaded")), \
+             patch.object(face_swapper, "SWAP_BOOST", ""), \
+             patch.object(face_swapper, "_session_pass_ms", lambda _session: 3.2):
+            model, said = face_swapper._prefer_256(inswapper, "")
+        self.assertEqual((model, said), (inswapper, "Face swap model: inswapper_128 on CUDAExecutionProvider (3 ms per pass)."))
 
     def test_a_named_model_is_used_and_inswapper_128_skips_the_other(self):
         self.assertTrue(self.choose("alphaface_256", ms=200, base=31))
         self.assertFalse(self.choose("inswapper_128", ms=1, base=31))
 
     def test_a_model_that_fails_to_load_leaves_inswapper(self):
-        self.assertFalse(self.choose("", ms=1, base=31, loads=False))
+        self.assertFalse(self.choose("hyperswap_1a_256", ms=1, base=31, loads=False))
 
     def test_the_model_is_set_once_and_announced_outside_the_lock(self):
         inswapper = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"]))

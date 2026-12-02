@@ -1,5 +1,6 @@
 from typing import Any, List, Optional, Tuple
 import cv2
+import functools
 import insightface
 import logging
 import queue
@@ -11,7 +12,7 @@ import modules.processors.frame.core
 from insightface.utils import face_align
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_one_face, get_many_faces, default_source_face
+from modules.face_analyser import get_one_face, get_many_faces, default_source_face, get_source_face
 from modules.typing import Face, Frame
 from modules.utilities import (
     is_image,
@@ -27,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 
 FACE_SWAPPER = None
-_LOADED_FOR = None  # the Swap model choice FACE_SWAPPER was loaded for ("" = automatic)
+_LOADED_FOR = None  # the model FACE_SWAPPER is (_loaded_as): a fallback to inswapper_128 counts as that
 THREAD_LOCK = threading.Lock()
 NAME = "DLC.FACE-SWAPPER"
 
@@ -293,10 +294,17 @@ def get_face_swapper() -> Any:
     with THREAD_LOCK:
         if FACE_SWAPPER is None:
             wanted = _wanted_model()
-            FACE_SWAPPER, _LOADED_FOR = _load_face_swapper(said, wanted), wanted
+            FACE_SWAPPER = _load_face_swapper(said, wanted)
+            _LOADED_FOR = _loaded_as(FACE_SWAPPER)
     for text in said:
         update_status(text, NAME)
     return FACE_SWAPPER
+
+
+def _loaded_as(model: Any) -> str:
+    """The Swap model name of a loaded model: a 256-px one that could not be
+    used fell back to inswapper_128, so picking it again tries it again."""
+    return model.name if isinstance(model, _Swapper256) else "inswapper_128"
 
 
 def switch_face_swapper() -> None:
@@ -315,10 +323,12 @@ def switch_face_swapper() -> None:
         wanted = _wanted_model()
         if (wanted or SWAPPER_AUTO) != name:
             return  # picked again since: that pick's own job downloads and loads it
-        if FACE_SWAPPER is None or _LOADED_FOR != wanted:  # an earlier switch may have loaded it
+        if FACE_SWAPPER is None or _LOADED_FOR != name:  # an earlier switch may have loaded it
             new = _load_face_swapper(said, wanted)
             if new is not None:
-                FACE_SWAPPER, _LOADED_FOR = new, wanted
+                FACE_SWAPPER, _LOADED_FOR = new, _loaded_as(new)
+        elif STATUS_NOTES.get("swap"):  # e.g. Auto <-> inswapper_128: already running
+            said.append(STATUS_NOTES["swap"])
     for text in said:
         update_status(text, NAME)
 
@@ -448,15 +458,15 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _session_pass_ms(session: Any) -> float:
-    """Best time of one pass on dummy inputs of the model's own shapes."""
+def _session_pass_ms(session: Any, runs: int = 6) -> float:
+    """Best time of one pass on dummy inputs of the model's own shapes (2 warm-up passes)."""
     feed = {
         i.name: np.random.rand(*[d if isinstance(d, int) else 1 for d in i.shape]).astype(
             np.float16 if "float16" in i.type else np.float32)
         for i in session.get_inputs()
     }
     times = []
-    for _ in range(6):
+    for _ in range(runs):
         start = time.perf_counter()
         session.run(None, feed)
         times.append(time.perf_counter() - start)
@@ -484,26 +494,37 @@ def _load_swapper_256(name: str) -> Any:
 
 
 def _prefer_256(inswapper: Any, wanted: str) -> tuple:
-    """(model, status line): ``wanted`` (a _wanted_model() value), or with "" the
-    256-px model unless it is clearly slower here than inswapper_128."""
+    """(model, status line): the 256-px model ``wanted`` (a _wanted_model()
+    value) names, else inswapper_128."""
     name = wanted or SWAPPER_AUTO
     if name not in SWAPPER_256:
-        return inswapper, "Face swap model: inswapper_128 (chosen)."
+        return inswapper, _inswapper_note(inswapper)
     try:
         candidate = _load_swapper_256(name)
         if candidate is None:
-            return inswapper, f"Face swap model: inswapper_128 ({name}.onnx could not be downloaded)."
+            return inswapper, _inswapper_note(inswapper, f"; {name}.onnx could not be downloaded")
         ms = _session_pass_ms(candidate.session)
         where = candidate.session.get_providers()[0]
-        if wanted:
-            return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass)."
-        base = _session_pass_ms(inswapper.session)
-        # ponytail: one timing at start; a fixed 1.25x / 10 ms rule, not a frame budget.
-        if ms <= max(1.25 * base, 10.0):
-            return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass; inswapper_128 {base:.0f} ms)."
-        return inswapper, f"Face swap model: inswapper_128 ({base:.0f} ms per pass; {name} took {ms:.0f} ms)."
+        return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass)."
     except Exception as e:
-        return inswapper, f"Face swap model: inswapper_128 ({name} not used: {e})."
+        return inswapper, _inswapper_note(inswapper, f"; {name} not used: {e}")
+
+
+def _inswapper_note(inswapper: Any, why: str = "") -> str:
+    """The status line for inswapper_128: where it runs and one pass's time,
+    measured here once (``dlc_pass_ms``), which decides the boost (_boost)."""
+    session = getattr(inswapper.session, "_underlying", inswapper.session)  # what _swap_tiles runs
+    where = session.get_providers()[0]
+    # ponytail: a CPU is not timed (about 750 ms a pass, far over FILE_BOOST_PASS_MS);
+    # a desktop CPU fast enough for the boost can still have it with DLC_SWAP_BOOST=1.
+    if where != "CPUExecutionProvider" and SWAP_BOOST not in ("0", "1"):
+        try:
+            with modules.globals.dml_lock:  # DirectML runs one model at a time; free elsewhere
+                inswapper.dlc_pass_ms = _session_pass_ms(session)
+            why = f"; {inswapper.dlc_pass_ms:.0f} ms per pass" + why
+        except Exception as e:  # never cost the swap itself
+            why += f"; not timed, so faces stay at 128 px: {e}"
+    return f"Face swap model: inswapper_128 on {where}" + (f" ({why[2:]})." if why else ".")
 
 
 _HAS_TORCH_CUDA = False
@@ -514,13 +535,9 @@ try:
 except ImportError:
     pass
 
-# Cache for paste-back
-_paste_cache = {
-    'soft_alpha': None,  # feathered alpha mask in aligned-face space
-    'alpha_size': 0,
-}
-
-
+# One template per size: with the boost, 128- and 256-px faces mix in one
+# video, and a single shared slot let one render thread swap it under another.
+@functools.lru_cache(maxsize=4)
 def _get_soft_alpha(size: int) -> np.ndarray:
     """Feathered alpha template in aligned-face space, cached.
 
@@ -531,20 +548,56 @@ def _get_soft_alpha(size: int) -> np.ndarray:
     per-frame gives a visually equivalent feather at O(crop_area) cost —
     the feather radius scales naturally with the affine transform.
     """
-    if _paste_cache['alpha_size'] != size:
-        # Elliptical (not square) template — matches the gumroad edition's
-        # _create_elliptical_mask. A full/eroded square leaves the aligned
-        # crop's corners near-opaque, so the swapped square's straight edges
-        # show as a visible box on the face. An ellipse (axes 0.44*size) zeroes
-        # the corners and the heavy blur feathers smoothly into the original.
-        center = (size // 2, size // 2)
-        axes = (int(size * 0.44), int(size * 0.44))
-        mask = np.zeros((size, size), dtype=np.uint8)
-        cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
-        mask = cv2.GaussianBlur(mask, ((31 * size // 128) | 1,) * 2, 12 * size / 128)
-        _paste_cache['soft_alpha'] = mask  # uint8 [0, 255] — blended via cv2 SIMD ops
-        _paste_cache['alpha_size'] = size
-    return _paste_cache['soft_alpha']
+    # Elliptical (not square) template — matches the gumroad edition's
+    # _create_elliptical_mask. A full/eroded square leaves the aligned
+    # crop's corners near-opaque, so the swapped square's straight edges
+    # show as a visible box on the face. An ellipse (axes 0.44*size) zeroes
+    # the corners and the heavy blur feathers smoothly into the original.
+    center = (size // 2, size // 2)
+    axes = (int(size * 0.44), int(size * 0.44))
+    mask = np.zeros((size, size), dtype=np.uint8)
+    cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
+    mask = cv2.GaussianBlur(mask, ((31 * size // 128) | 1,) * 2, 12 * size / 128)
+    mask.setflags(write=False)  # shared by every caller
+    return mask  # uint8 [0, 255] — blended via cv2 SIMD ops
+
+
+@functools.lru_cache(maxsize=4)
+def _masked_alpha(size: int) -> np.ndarray:
+    """The template used with the occlusion mask instead of the oval (uint8).
+
+    The occluder already cuts the face out along its own contour, so from the
+    eyes down this keeps the whole crop but a thin feathered border: jaw,
+    cheeks and chin are swapped right up to the face's edge, where the oval
+    left them half done. Above the eyes it keeps the oval's rounded top: there
+    the occluder counts the hairline as face, and inswapper paints its own
+    hair strokes at the temples. With the contour feather below, ArcFace
+    likeness of the swap to the source rose by about 0.07 at every head angle
+    in local tests (0.67 -> 0.74 on 37 faces turned 25 degrees or more).
+    """
+    scale = size / 128.0
+    top = _get_soft_alpha(size).astype(np.float32) / 255.0
+    top[size // 2:] = 1.0
+    top = cv2.GaussianBlur(top, (0, 0), 2.0 * scale)  # no step at the eye line
+    border = max(int(round(6 * scale)), 1)  # about FaceFusion's box mask at blur 0.15
+    box = np.zeros((size, size), np.float32)
+    box[border:-border, border:-border] = 1.0
+    box = cv2.GaussianBlur(box, (0, 0), 2.25 * scale)  # 0 at the crop's edge: no seam there
+    alpha = np.round(np.minimum(top, box) * 255.0).astype(np.uint8)
+    alpha.setflags(write=False)  # shared by every caller
+    return alpha
+
+
+def _match_colour(fake: np.ndarray, original: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """``fake`` shifted so its median colour (LAB) where ``alpha`` pastes it
+    (over half) is ``original``'s there; see COLOR_MATCH."""
+    face = alpha > 127
+    if np.count_nonzero(face) < 64:  # almost all covered: nothing to measure
+        return fake
+    fake_lab = cv2.cvtColor(fake, cv2.COLOR_BGR2LAB)
+    shift = (np.median(cv2.cvtColor(original, cv2.COLOR_BGR2LAB)[face], axis=0)
+             - np.median(fake_lab[face], axis=0))
+    return cv2.cvtColor(np.clip(fake_lab + shift, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 # --- Occlusion mask ---
 # The swap model repaints the whole aligned crop, so anything in front of the
@@ -560,9 +613,9 @@ SWAPPER_256 = {
     "hyperswap_1b_256": ("models-3.3.0", 402742682, "5124031789c42f71b9558fb71954ef7aedb6da7ed9fac79293e23c61a792a73e"),
     "alphaface_256": ("models-3.9.0", 555624110, "efcca3ffa1c28b75a007f689b39f7d4716c02810e7fa72d892e175f0b058a2e2"),
 }
-# Default: HyperSwap 1a (FaceFusion's own default) unless it is clearly slower
-# than inswapper_128 on this machine. DLC_SWAPPER names one model instead.
-SWAPPER_AUTO = "hyperswap_1a_256"
+# Default: inswapper_128, which testers preferred to HyperSwap's look; its
+# 128-px softness is handled by the boost below. DLC_SWAPPER names one model instead.
+SWAPPER_AUTO = "inswapper_128"
 # What the Swap model menu offers. "auto" leaves it to DLC_SWAPPER, else the rule above.
 SWAP_MODEL_CHOICES = ("auto", "inswapper_128", *SWAPPER_256)
 SWAPPER_NAME = os.environ.get("DLC_SWAPPER", "").strip().lower()
@@ -605,10 +658,13 @@ OCCLUDER_SLOW_MS = 30.0
 OCCLUDER_SIZE = 256
 # Feather sigmas in 128px aligned-face pixels, both inwards only: the occluder
 # itself always stays fully original. Tight at every edge, so the face stays
-# swapped right up to a finger or a glasses frame; wide along the face
-# contour, where a hard cut shows as a seam.
+# swapped right up to a finger or a glasses frame; a little wider along the
+# face contour, where a hard cut shows as a seam. 5 there left a band of the
+# original face inside the jaw and cheeks: 2 raised ArcFace likeness to the
+# source by 0.06 to 0.07 on 42 test faces, with about as little of a hand or
+# a microphone painted over (44 occluded faces).
 OCCLUDER_EDGE_FEATHER = 1.5
-OCCLUDER_CONTOUR_FEATHER = 5.0
+OCCLUDER_CONTOUR_FEATHER = 2.0
 # Occluders thinner than this kernel (fingers, glasses frames) are closed over
 # when finding the face contour, so they don't get the wide feather.
 _OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
@@ -616,17 +672,43 @@ _OCCLUDERS: Any = None  # onnxruntime sessions, or False once loading has failed
 # The last load's status lines ("swap", "mask"). The models load before the
 # window opens, so Live shows these again when it starts.
 STATUS_NOTES: dict = {}
-# inswapper_128 draws a 128px face that is stretched over the face in the
-# frame, which leaves the eyes soft. A light unsharp mask on the swapped crop
-# brings the edges back and touches only pixels that are pasted, so a hand or
-# glasses in front stay as they are. Strength; DLC_SWAP_SHARPEN=0 turns it off.
-# ponytail: one fixed strength. A face stretched more than about 6x shows the
-# model's dot pattern more; lower this or use a face enhancer there.
+# A face inswapper draws at 128 px (no boost: Live on most hardware, small
+# faces) is stretched over the face in the frame, which leaves the eyes soft.
+# A light unsharp mask on the swapped crop brings the edges back and touches
+# only pixels that are pasted, so a hand or glasses in front stay as they are.
+# Strength; DLC_SWAP_SHARPEN=0 turns it off. 1.0 turned the model's dot pattern
+# into coloured speckle on close faces; 0.5 keeps most of the crisper eyes.
 try:
-    SWAP_SHARPEN = min(float(os.environ.get("DLC_SWAP_SHARPEN", "1.0")), 5.0)  # "inf" would paint the face black
+    SWAP_SHARPEN = min(float(os.environ.get("DLC_SWAP_SHARPEN", "0.5")), 5.0)  # "inf" would paint the face black
 except ValueError:
-    print("DLC_SWAP_SHARPEN is not a number (use 0 to turn it off); using 1.0")
-    SWAP_SHARPEN = 1.0
+    print("DLC_SWAP_SHARPEN is not a number (use 0 to turn it off); using 0.5")
+    SWAP_SHARPEN = 0.5
+# Pixel boost (FaceFusion's name; "swapper resolution" in VisoMaster and Rope).
+# Where a face is drawn at least BOOST_MIN_SCALE x 128 px in the frame,
+# inswapper runs on the 4 interleaved 128-px sub-grids of a 256-px crop and the
+# outputs are put back together: a face drawn at 256 px instead of a stretched
+# 128-px one, without the speckle. It costs 4 passes instead of 1, so it is used
+# for photos and videos where one pass takes under FILE_BOOST_PASS_MS (a GPU or
+# the Neural Engine, not a CPU), and in Live where it takes under
+# LIVE_BOOST_PASS_MS (a fast graphics card), timed once at load. DLC_SWAP_BOOST=0
+# never boosts; =1 boosts every face over the size, Live included. Live's
+# single-face path with Async swap on never boosts (AsyncLiveSwapper: 128 px).
+# ponytail: 256 only. 512 (16 passes) looked no better than 256 in local tests.
+SWAP_BOOST = os.environ.get("DLC_SWAP_BOOST", "").strip()
+BOOST_MIN_SCALE = 1.2  # boost faces drawn at least this much larger than 128 px
+# No hysteresis needed: at 1.2x the 128- and 256-px swaps of a face differed by
+# about as much as 0.5 px of landmark jitter does (4 test faces), so a face
+# hovering there does not flicker between the two.
+FILE_BOOST_PASS_MS = 100.0
+LIVE_BOOST_PASS_MS = 4.0
+# Set on Live's own thread (ui._ProcessingWorker): its swaps keep to Live's
+# budget, while a render or the preview running beside it keeps to a file's.
+LIVE_THREAD = threading.local()
+# inswapper paints its own skin tone and light (from the source photo) over
+# the face: an orange or blue cast. The swapped face is shifted to the median
+# colour (LAB) of the face it covers, which took the colour gap from 4.0 to
+# 0.8 (LAB units) on 33 test faces, likeness unchanged. DLC_COLOR_MATCH=0 turns it off.
+COLOR_MATCH = os.environ.get("DLC_COLOR_MATCH", "1").strip() != "0"
 # The mask needs only the frame and the alignment, so swap_face starts it here
 # before the swap model runs and the paste collects it. Measured per frame:
 # 40.4 -> 36.8 ms on an M2 Max (CoreML), 810 -> 753 ms on its CPU alone.
@@ -863,7 +945,7 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     h, w = target_img.shape[:2]
     face_h, face_w = aimg.shape[:2]
     # inswapper's aligned-face space is square (128x128). _get_soft_alpha
-    # caches a single NxN template keyed by N, so fail loudly if that ever
+    # caches one NxN template per N, so fail loudly if that ever
     # stops being true rather than silently mis-warping the alpha mask.
     assert face_h == face_w, f"Expected square aligned face, got {face_h}x{face_w}"
     IM = cv2.invertAffineTransform(M)
@@ -897,11 +979,26 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
         else:
             mask = occlusion_alpha(target_img, M, face_h)
         if mask is not None:
-            soft_alpha = cv2.multiply(soft_alpha, mask, scale=1.0 / 255.0)
-    if SWAP_SHARPEN > 0 and face_h <= 128:  # the 256-px models are sharp already
+            # Poisson Blend clones inside a fixed oval (_apply_poisson_blend) that
+            # meets the original face at its edge: a jaw swapped past it shows a seam.
+            template = _get_soft_alpha(face_h) if modules.globals.poisson_blend else _masked_alpha(face_h)
+            soft_alpha = cv2.multiply(template, mask, scale=1.0 / 255.0)
+    if COLOR_MATCH:
+        original = cv2.warpAffine(target_img, M, (face_w, face_h), borderMode=cv2.BORDER_REPLICATE)
+        measured = soft_alpha
+        if x1 < 0 or y1 < 0 or x2 >= w or y2 >= h:
+            # Past the frame's edge the model was given black (norm_crop2) and
+            # `original` holds smeared edge colour: count only pixels in the frame.
+            in_frame = cv2.warpAffine(np.full((h, w), 255, np.uint8), M, (face_w, face_h),
+                                      flags=cv2.INTER_NEAREST)
+            measured = cv2.min(soft_alpha, in_frame)
+        bgr_fake = _match_colour(bgr_fake, original, measured)
+    if SWAP_SHARPEN > 0 and face_h <= 128:  # 256-px output (boost, 256 models) is sharp already
         soft = cv2.GaussianBlur(bgr_fake, (0, 0), face_h / 128.0)
         bgr_fake = cv2.addWeighted(bgr_fake, 1.0 + SWAP_SHARPEN, soft, -SWAP_SHARPEN, 0)
-    bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
+    # Cubic: the face is enlarged here, and linear blurs it further.
+    bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), flags=cv2.INTER_CUBIC,
+                                   borderMode=cv2.BORDER_REPLICATE)
     alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (crop_w, crop_h), borderValue=0)
 
     target_crop = target_img[y1p:y2p, x1p:x2p]
@@ -948,16 +1045,20 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
             frame = np.ascontiguousarray(frame)
 
         directml = any("DmlExecutionProvider" in p for p in modules.globals.execution_providers)
+        boost = _boost(face_swapper, target_face.kps)
+        size = face_swapper.input_size[0] * boost
         if (getattr(modules.globals, "occlusion_mask", False) and occlusion_mask_ready()
                 and set(modules.globals.execution_providers) <= _MASK_BESIDE_SWAP):
-            # Start the mask now, on the alignment face_swapper.get() computes
-            # below, so it runs beside the swap model instead of after it.
-            size = face_swapper.input_size[0]
+            # Start the mask now, on the alignment the swap below uses, so it
+            # runs beside the swap model instead of after it.
             aligned = face_align.estimate_norm(target_face.kps, size)
             occlusion = (aligned, _OCCLUSION_POOL.submit(occlusion_alpha, frame, aligned, size))
 
         # Use paste_back=False and our optimized paste-back
-        if directml:
+        if boost > 1:
+            aimg, M = face_align.norm_crop2(frame, target_face.kps, size)
+            bgr_fake = _swap_tiles(face_swapper, source_face, aimg, boost)
+        elif directml:
             with modules.globals.dml_lock:
                 bgr_fake, M = face_swapper.get(
                     frame, target_face, source_face, paste_back=False
@@ -1243,6 +1344,27 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
         pred = session.run(face_swapper.output_names, inputs)[0]
     bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
     return np.ascontiguousarray(bgr_fake[:, :, ::-1])
+
+
+def _swap_tiles(face_swapper: Any, source_face: Face, aimg: np.ndarray, k: int) -> np.ndarray:
+    """inswapper on each of the k*k interleaved 128-px sub-grids of ``aimg``
+    (128k px, aligned), put back together: a 128k-px swap (see SWAP_BOOST)."""
+    tiles = aimg.reshape(128, k, 128, k, 3).transpose(1, 3, 0, 2, 4).reshape(k * k, 128, 128, 3)
+    out = np.stack([_swap_aligned_face(face_swapper, source_face, np.ascontiguousarray(t)) for t in tiles])
+    return np.ascontiguousarray(out.reshape(k, k, 128, 128, 3).transpose(2, 0, 3, 1, 4).reshape(128 * k, 128 * k, 3))
+
+
+def _boost(face_swapper: Any, kps: np.ndarray) -> int:
+    """2 to swap this face at 256 px in 4 inswapper passes, else 1 (SWAP_BOOST)."""
+    if SWAP_BOOST == "0" or isinstance(face_swapper, _Swapper256) or face_swapper.input_size[0] != 128:
+        return 1
+    M = face_align.estimate_norm(np.asarray(kps, dtype=np.float32), 128)
+    if np.sqrt(abs(np.linalg.det(M[:, :2]))) * BOOST_MIN_SCALE > 1.0:  # crop px per frame px
+        return 1  # drawn under 1.2x 128 px: 128 is enough
+    if SWAP_BOOST == "1":
+        return 2
+    pass_ms = getattr(face_swapper, "dlc_pass_ms", float("inf"))  # timed at load: _inswapper_note
+    return 2 if pass_ms <= (LIVE_BOOST_PASS_MS if getattr(LIVE_THREAD, "on", False) else FILE_BOOST_PASS_MS) else 1
 
 
 # --- START: Mac M1-M5 Optimized Face Detection ---
@@ -1556,17 +1678,9 @@ def process_frames(
             # Log the error but allow proceeding; subsequent check will stop processing.
         else:
             try:
-                source_img = imread_unicode(source_path)
-                if source_img is None:
-                    # Specific error for file reading failure
-                    update_status(f"Error reading source image file {source_path}. Please check the path and file integrity.", NAME)
-                else:
-                    source_face = get_one_face(source_img)
-                    if source_face is None:
-                        # Specific message for no face detected after successful read
-                        update_status(f"Warning: Successfully read source image {source_path}, but no face was detected. Swaps will be skipped.", NAME)
-                    # Free memory immediately after extracting face
-                    del source_img
+                source_face = get_source_face(source_path)
+                if source_face is None:
+                    update_status(f"Warning: could not read a face from the source image {source_path}. Swaps will be skipped.", NAME)
             except Exception as e:
                 # Print the specific exception caught
                 import traceback
@@ -1683,13 +1797,9 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
 
         else: # Simple mode
             try:
-                source_img = imread_unicode(source_path)
-                if source_img is None:
-                    update_status(f"Error: Could not read source image: {source_path}", NAME)
-                    return
-                source_face = get_one_face(source_img)
-                if not source_face:
-                    update_status(f"Error: No face found in source image: {source_path}", NAME)
+                source_face = get_source_face(source_path)
+                if source_face is None:
+                    update_status(f"Error: could not read a face from the source image: {source_path}", NAME)
                     return
             except Exception as src_e:
                  update_status(f"Error reading or analyzing source image {source_path}: {src_e}", NAME)
