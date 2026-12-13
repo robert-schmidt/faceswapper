@@ -1184,7 +1184,9 @@ class MainWindow(QMainWindow):
             f"Expect a delay and a smaller picture. {cloud.MODELS[model]['note']} No sound is sent. "
             "Reactor checks photos and ends a session that breaks its rules, which forbid copying a "
             "real person without their consent. The mask, the sliders, Smooth mode and the switches "
-            "for several people do not apply. We have not yet run it with a real account ourselves.")
+            "for several people do not apply. A photo or video file is still swapped on this computer, "
+            "with the face model chosen under 'On this computer'. "
+            "We have not yet run it with a real account ourselves.")
         most = a_minute * modules.globals.cloud_minutes
         self._cloud_limit_label.setText(
             f"A webcam left on cannot run up a bill: one start costs about ${most:.2f} at most. "

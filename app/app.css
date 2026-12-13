@@ -23,7 +23,7 @@ button.quiet:hover { color: var(--text); }
 button.icon { padding: 7px; line-height: 0; }
 button.icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 /* the close button of Setup, About and More options: the same corner of each */
-.close { position: fixed; top: 12px; right: 12px; z-index: 1; }  /* fixed: it stays put while the panel scrolls */
+.close { position: fixed; top: 12px; right: 12px; z-index: 1; }  /* fixed: it stays put while a sheet scrolls */
 .mac .close { top: 34px; }
 * { scrollbar-width: thin; scrollbar-color: #2c3242 transparent; }
 select, input[type=password] { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; }
@@ -37,11 +37,12 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 .mark.big { font-size: 56px; }
 
 /* the three steps */
-#side { display: flex; flex-direction: column; gap: 18px; padding: 18px 16px 12px; background: var(--panel); border-right: 1px solid var(--line); min-height: 0; overflow-y: auto; -webkit-app-region: drag; }
+#side { display: flex; flex-direction: column; gap: 18px; padding: 18px 16px 12px; background: var(--panel); border-right: 1px solid var(--line); min-height: 0; overflow: hidden; -webkit-app-region: drag; }
 #side > * { -webkit-app-region: no-drag; }
 #side .mark { -webkit-app-region: drag; }
 .mac #side { padding-top: 50px; }
-#steps { display: grid; gap: 18px; flex: 1; align-content: start; }
+/* only the steps scroll, so the buttons under them stay in a low window; the 4px keep the focus rings whole */
+#steps { display: grid; gap: 18px; flex: 1; align-content: start; min-height: 0; overflow-y: auto; padding: 4px; margin: -4px; }
 .step { display: grid; gap: 8px; }
 .step h2 { font: 600 14px/1.2 var(--ui); display: flex; align-items: center; gap: 9px; }
 .step h2 b { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--raise); border: 1px solid var(--line); font-size: 12px; }
@@ -91,7 +92,10 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 /* more options */
 #more { width: 372px; overflow-y: auto; padding: 18px 16px 24px; background: var(--panel); border-left: 1px solid var(--line); display: grid; gap: 14px; align-content: start; }
 .mac #more { padding-top: 40px; }
-#more header { display: flex; align-items: center; gap: 8px; }
+/* the heading and its X stay on top, on the panel's own colour: a menu scrolling by under a see-through X lost its clicks to it */
+#more header { display: flex; align-items: center; gap: 8px; position: sticky; top: -18px; z-index: 1; margin: -18px -16px 0; padding: 18px 16px 8px; background: var(--panel); }  /* top: sticky counts from inside the panel's padding */
+.mac #more header { top: -40px; margin-top: -40px; padding-top: 40px; }
+#more header .close { position: absolute; }
 #more header h2 { flex: 1; font: 700 17px/1.2 var(--ui); letter-spacing: -.02em; }
 .card { border: 1px solid var(--line); border-radius: 12px; padding: 4px 14px; }
 .card > summary { cursor: pointer; font-weight: 600; padding: 9px 0; list-style-position: outside; }

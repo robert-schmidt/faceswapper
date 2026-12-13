@@ -283,12 +283,30 @@ class OcclusionAlphaTest(unittest.TestCase):
         model_mask = np.zeros((256, 256), dtype=np.float32)
         model_mask[40:216, 40:216] = 1.0    # face: 20..108 at 128px
         model_mask[60:72, 150:166] = 0.3    # a mark: 6 x 8 px at 128px, touching nothing outside
+        model_mask = cv2.GaussianBlur(model_mask, (0, 0), 1.5)  # soft, as the model draws it: a dip around the mark
         model_mask[150:200, 100:160] = 0.0  # a cup: 25 x 30 px
 
         alpha = self._alpha(model_mask)
 
         self.assertGreater(int(alpha[28:39, 72:86].min()), 250)  # the mark and around it: swapped
         self.assertTrue((alpha[75:100, 50:80] == 0).all())   # the cup: original
+
+    def test_an_island_near_the_size_limit_is_closed_in_part(self):
+        """Cut off at one size, an island that size was swapped in one frame and
+        the person's own skin in the next."""
+        def middle_of_an_island(side):  # a square island of this many px (128-px crop) on the cheek
+            model_mask = np.zeros((256, 256), dtype=np.float32)
+            model_mask[40:216, 40:216] = 1.0
+            model_mask[130:130 + side * 2, 150:150 + side * 2] = 0.0
+            return int(self._alpha(model_mask)[65 + side // 2, 75 + side // 2])
+
+        limit = face_swapper.OCCLUDER_HOLE_MAX * 128 * 128  # 98 px
+        self.assertTrue(9 * 9 < limit < 10 * 10 < 11 * 11 < 2 * limit < 15 * 15)
+        closed, nearly, half, kept = (middle_of_an_island(side) for side in (9, 10, 11, 15))
+        self.assertGreater(closed, 250)
+        self.assertGreater(nearly, 200)        # just over the limit: not suddenly open
+        self.assertTrue(40 < half < nearly)
+        self.assertEqual(kept, 0)
 
     def test_the_face_is_swapped_right_up_to_a_hand_across_its_middle(self):
         """A hand under the eyes: the eyes just above it keep the new face."""

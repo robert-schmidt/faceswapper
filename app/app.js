@@ -87,7 +87,7 @@ function drawSteps() {
     </section>
     <section class="step${ready && s.live ? ' done' : ''}">
       <h2><b>3</b>${ready && s.live ? 'The webcam is on' : 'Start'}</h2>
-      ${ready && s.live ? `<button class="go stop" data-act="stop"${S.stopping ? ' disabled' : ''}>${S.stopping ? 'Stopping…' : 'Stop'}${paid ? '<small>ends the paid session</small>' : ''}</button>`
+      ${ready && s.live ? `<button class="go stop" data-act="stop"${S.stopping ? ' disabled' : ''}>${S.stopping ? 'Stopping…' : 'Stop'}${paid && !s.cloud.next_start ? '<small>ends the paid session</small>' : ''}</button>`
         : `<button class="go primary" data-act="start"${ready && s.can.start && !S.starting ? '' : ' disabled'}>${S.starting ? 'Starting…' : 'Start webcam'}${
           paid ? `<small>cloud model: about ${money(paid)} a minute</small>` : ''}</button>`}
     </section>
@@ -157,7 +157,7 @@ function drawMore() {
   if (fresh('more', options.map((o) => [o.name, o.kind, o.card, o.label, o.help, o.choices, o.min, o.max]))) {
     const open = new Set([...panel.querySelectorAll('details[open]')].map((d) => d.dataset.card));
     const cards = [...new Set([opt('cb_cloud').card, ...options.map((o) => o.card)])];  // "Model" first
-    panel.innerHTML = `${closeX('data-act="more"')}<header><h2>More options</h2></header>
+    panel.innerHTML = `<header><h2>More options</h2>${closeX('data-act="more"')}</header>
       <p class="help">Everything here is already on the setting that works best for most people. Each has a line saying what it does.</p>
       <button data-act="reset" id="reset">Back to recommended settings</button>
       ${cards.map((card, i) => {

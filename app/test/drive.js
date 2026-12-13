@@ -112,18 +112,28 @@ module.exports = async (win, app, asked, the) => {
       return app.quit();
     }
 
-    await click('[data-act=model]');
+    // More options by its own button first, and its Model card closed: "Change" has to open that card again
+    await click('#morebtn');
     await until('more options', `!document.querySelector('#more').hidden && document.querySelectorAll('#more details').length >= 4`);
     ok(await js(`const card = document.querySelector('#more details'); return card.dataset.card === 'Model' && card.open && !!card.querySelector('[data-set=cb_cloud]') && !!card.querySelector('[data-set=cb_swap_model]')`),
-      'Change, under the model, opens More options on its first card, Model, with where the swap is made and the face model');
+      'More options starts on its first card, Model, with where the swap is made and the face model');
+    await js(`document.querySelector('#more details').open = false`);
+    await click('#morebtn');
+    await until('more options to close', `document.querySelector('#more').hidden`);
+    await click('[data-act=model]');
+    await until('more options', `!document.querySelector('#more').hidden`);
+    ok(await js(`const more = document.querySelector('#more'), card = more.querySelector('details');
+      return card.dataset.card === 'Model' && card.open && more.scrollTop === 0 && document.activeElement.dataset.set === 'cb_cloud'`),
+      'Change, under the model, opens More options at the Model card, opened again, with the keyboard on where the swap is made');
     ok(/Mirror the picture/.test(await text('#more')) && /Flips the picture left to right/.test(await text('#more')), 'More options lists the options with the line under each saying what it does');
     ok(!/A different face for each person/.test(await text('#more')), 'without the option that needs a window of its own');
+    await js(`document.activeElement.blur()`);
+    await shot('4-more-options');  // before anything is changed: the README shows the recommended settings
     await change('[data-set=sw_mirror]', 'el.checked = true');
     await until('the mirror', `S.a.s.options.find((o) => o.name === 'sw_mirror').value === true`);
     await change('[data-set=s_sharpness]', 'el.value = 20');
     await until('the slider', `S.a.s.options.find((o) => o.name === 's_sharpness').value === 20`);
     ok(await js(`return S.a.s.changed`), 'a switch and a slider changed in the window reach the engine while the webcam is on');
-    await shot('4-more-options');
 
     await click('[data-act=stop]');
     await until('the stop', `document.querySelector('#live').hidden && /^Ready/.test(document.querySelector('#idle h1').textContent)`);
@@ -151,6 +161,9 @@ module.exports = async (win, app, asked, the) => {
     await click('[data-act=reset]');
     await until('the reset', `S.a.s.options.find((o) => o.name === 'cb_cloud').value === 0 && !S.a.s.changed`);
     ok(!(await option('sw_mirror')) && !/\$/.test(await text('[data-act=start]')), 'Back to recommended settings: this computer again, free, every option as shipped');
+    await until('the face model to come back', `!document.querySelector('[data-field=cb_swap_model]').hidden`);
+    ok(await js(`return !document.querySelector('[data-set=sw_show_fps]').disabled && [...document.querySelectorAll('#more [data-note]')].every((note) => note.hidden)`),
+      'and with it the face model is back, Show speed can be switched again, and no card carries a note');
     await click('#more .close');
     await until('more options to close', `document.querySelector('#more').hidden`);
     ok(true, 'the X at the top of More options closes it');
