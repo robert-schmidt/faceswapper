@@ -4,7 +4,7 @@
 
 Real-time face swap for your webcam.
 
-This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds seven things:
+This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds eight things:
 
 - **Three steps, nothing to choose.** Choose a face photo, pick your camera, click **Start webcam**. Every other option is behind **More options**, already on its recommended setting, with a line under it saying what it does.
 - **The swap stays on the face.** The original looks for the face every few frames and paints the swap where the face was in between, so on a moving head it trailed behind (on a slow computer by up to a second). Here the face is looked for by the camera's clock, and carried forward along its movement in between. Where the swap model is slow, the picture no longer waits for it (**Smooth mode**, automatic). Measured on an M2 Max with a head moving across the picture (eyes 140 pixels apart): the swap was off by 9 pixels on average and 36 at worst before, 3 and 7 now. With the swap model made six times slower to stand in for a slow graphics card: 36 and 122 before, 2 and 8 now, at 30 pictures a second instead of 5. With the face search slowed as well, as on a computer without a graphics card: 50 and 167 before, 2 and 4 now, at 7 pictures a second instead of 4. These slow cases are a fast computer slowed down; a real slow computer has not been measured yet.
@@ -12,6 +12,7 @@ This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksi
 - **Virtual camera.** One switch makes the swapped video show up as a webcam called "OBS Virtual Camera" in Zoom, Meet, Teams, Discord and so on.
 - **Adapts to your computer.** The first time, it times the mask model on your hardware and adds a second model only if your graphics card is fast enough; it keeps to that choice afterwards. It also prints which hardware really runs the swap, so a graphics card that silently is not being used gets noticed.
 - **More from the original model.** It keeps the original swap model, inswapper_128, which testers preferred to newer ones, and gets more out of it. Where the hardware is fast enough (a graphics card or Apple Silicon, not a plain processor), close faces in photos and videos are drawn at 256 pixels instead of 128; live video does that too where one model pass takes under 4 ms, which needs a fast graphics card. With the occlusion mask on, the whole face is swapped up to its edge, including jaw and cheeks. The swapped face takes the colour of the light in your video. In local tests the swapped face looked more like the source person on every head angle (ArcFace similarity 0.67 to 0.74 on faces turned 25 degrees or more).
+- **A cloud model, if you want one (optional, paid, off by default).** The swap on your computer changes the face. Under **More options** you can pick a cloud model that replaces the whole person instead, the way Decart's Lucy does, paid by the minute from your own account at [Reactor](https://reactor.inc). See [Cloud model](#cloud-model-the-whole-person-optional-paid). It is built and tested against Reactor's client, but we have not yet run it with a real account.
 - **Several photos of the person.** Pick a front photo and one or two turned to the side: the app averages them into one face, which looked more like the person than any single photo (0.60 to 0.74 against other pictures of them).
 
 > **Use it responsibly.** Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone. You are responsible for what you do with it.
@@ -117,6 +118,38 @@ Nothing. Every option there is already on the setting that works best for most p
 
 The rest of that panel swaps a face in a photo or video file instead of the webcam.
 
+### Cloud model: the whole person (optional, paid)
+
+A tester asked why this app cannot work like Lucy 2.6. Lucy does not swap a face: a large model in a data centre redraws the whole person (face, hair, body, usually the clothes) from one photo. No home computer runs such a model at live speed, so it can only be rented by the minute. That is what this option does, and why it is off unless you choose it.
+
+**What we use and why.** Lucy itself was not open to us: signing up at Decart did not work in December 2026, fal.ai stops hosting it on 27 December 2026, and the model fal names as its replacement (Eden Live) restyles the whole picture and takes no photo of a person. [Reactor](https://reactor.inc) rents two models that do Lucy's job and has a client this app can use directly:
+
+| Model | What it does | Price | Notes |
+| --- | --- | --- | --- |
+| XMAX X2.1 | Replaces the person with the one in your photo, following a written instruction the app sends | about $0.10 a minute ($6.12 an hour) | Delay and picture size are not published for this version |
+| Vidu S2-Editing | Replaces the person with the one in your photo | about $0.42 a minute ($25.20 an hour) | 952 x 544 picture; no delay is published for this version (its maker gives about 2.3 seconds for its newer one) |
+
+Prices are Reactor's on 13 December 2026 and are fixed in the app (`modules/cloud.py`); check [Reactor's price list](https://api.reactor.inc/pricing) if in doubt.
+
+**To use it:**
+
+1. In the `faceswapper` folder, install Reactor's client and a library for your computer's keychain, then start the app again. On a Mac: `venv/bin/python -m pip install -r requirements-cloud.txt`. On Windows: `venv\Scripts\python -m pip install -r requirements-cloud.txt`.
+2. **More options**, **Cloud model**: pick a model under **Where the swap is made**.
+3. Click **Get a key**. It opens Reactor in your browser: create an account or sign in, click your user icon, open **API Keys**, create a key, paste it into the box and click **Check and save**. The check is free. The key is kept in your computer's keychain (Keychain on a Mac, Credential Manager on Windows), never in the app's folder. You can also set it as `REACTOR_API_KEY` before starting the app; the app then uses that one and takes none in the window.
+4. Choose a face photo and click **3. Start webcam**. The button shows the price while a cloud model is chosen.
+
+**What it costs and how it is kept in check.** You pay Reactor from your own account for every second from the moment it has a machine ready for you, a few seconds before the first picture, until you close the preview window, also while nothing moves. Waiting for a machine is free. The window says when the paying starts, shows the running cost every 15 seconds and the total at the end. **Stop by itself after** (10 minutes unless you change it) ends the session for you, Reactor is told the same limit and ends it on its side too, and if the app crashes Reactor ends the session after 30 seconds (those are paid). To go back, pick **On this computer** or click **Back to recommended settings**: either one also ends a cloud session that is running.
+
+**Limits, plainly:**
+
+- Your camera video and your first face photo are sent to Reactor while it is on. The photo goes as a fresh copy: turned upright, without its file name or what the camera wrote into the file. Nothing is sent when the swap is made on this computer.
+- The picture in a video call keeps the model's own shape: fitted into the size you chose, with dark edges where it does not fill it.
+- It replaces the whole person, not just the face, so it will not look like the local swap, and there is a delay.
+- Reactor checks photos and instructions and ends a session that breaks [its rules](https://www.reactor.inc/legal/acceptable-use), which forbid impersonating a person without their consent. The same goes here as for the rest of this app: only a face you have permission to use.
+- The mask, the sliders, Smooth mode, **Show speed** and the switches for several people do not apply to it.
+- No sound is sent or changed.
+- **Not yet run with a real account.** It is written against Reactor's published client and documentation and tested with a stand-in for their service (what is sent, that a session is always ended, where the key is kept). How good the likeness is, and the real delay, we do not know yet. If you try it, please tell us what you see.
+
 ## 4. Update it
 
 In the `faceswapper` folder:
@@ -131,7 +164,7 @@ An update does not change how the swapped face is drawn (the model, the mask, th
 
 ### What changed
 
-- **2026.12**: the window is three steps, with everything else under **More options**. The face is drawn the same; it now stays on a moving head, and a slow computer shows a smooth picture (Smooth mode, Automatic) instead of a few pictures a second. What the app picks for your computer by its speed (a second mask model, 256-pixel drawing in live video) is picked once and kept, where it used to be measured again at every start and could come out differently. For a new install the picture size starts at 1280 x 720. **Fix Blueish Cam** is gone (it did nothing in live video); **Destroy** is gone (close the window). Some names are plainer: **Live** is **Start webcam**, **Virtual camera** is **Show it in Zoom, Meet, Teams**, **Occlusion Mask** is **Keep hands and objects in front of the face**, **Async swap** is **Smooth mode**, **Swap model** is **Face model**, **Face Enhancer** is **Extra face detail**, **Resolution** is **Picture size**, **Det size** is **Face search size**, **Transparency** is **Swap strength**. The mouse wheel no longer changes a menu or slider it happens to pass over.
+- **2026.12**: the window is three steps, with everything else under **More options**. The face is drawn the same; it now stays on a moving head, and a slow computer shows a smooth picture (Smooth mode, Automatic) instead of a few pictures a second. What the app picks for your computer by its speed (a second mask model, 256-pixel drawing in live video) is picked once and kept, where it used to be measured again at every start and could come out differently. For a new install the picture size starts at 1280 x 720. New and off unless you choose it: a **Cloud model** card under **More options**. **Fix Blueish Cam** is gone (it did nothing in live video); **Destroy** is gone (close the window). Some names are plainer: **Live** is **Start webcam**, **Virtual camera** is **Show it in Zoom, Meet, Teams**, **Occlusion Mask** is **Keep hands and objects in front of the face**, **Async swap** is **Smooth mode**, **Swap model** is **Face model**, **Face Enhancer** is **Extra face detail**, **Resolution** is **Picture size**, **Det size** is **Face search size**, **Transparency** is **Swap strength**. The mouse wheel no longer changes a menu or slider it happens to pass over.
 
 ## How fast is it?
 

@@ -68,11 +68,12 @@ class LiveClickWhileLiveTest(unittest.TestCase):
         main = ui.MainWindow(lambda: None, lambda *a, **k: None)
         import modules.globals
         main._camera_indices = [0]
-        open_preview = Mock(isVisible=lambda: True, camera_index=0,
+        open_preview = Mock(isVisible=lambda: True, camera_index=0, cloud_model="",
                             resolution=tuple(modules.globals.capture_resolution))
         main.cb_camera.clear(); main.cb_camera.addItem("Camera 0")
         with patch.object(ui, "_WEBCAM_PREVIEW", open_preview), \
              patch.object(modules.globals, "map_faces", False), \
+             patch.object(modules.globals, "cloud_model", ""), \
              patch.object(ui, "_open_webcam_preview", side_effect=AssertionError("restarted Live")):
             main._on_live()
         open_preview.raise_.assert_called_once()

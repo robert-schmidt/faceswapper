@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QScrollArea,
@@ -161,6 +162,14 @@ QComboBox {
     min-height: 24px;
 }
 QComboBox:hover { border-color: #2d6cdf; }
+QLineEdit {
+    background-color: #2a2a2a;
+    border: 1px solid #404040;
+    border-radius: 6px;
+    padding: 6px 10px;
+    min-height: 24px;
+}
+QLineEdit:focus { border-color: #2d6cdf; }
 QComboBox QAbstractItemView {
     background-color: #2a2a2a;
     selection-background-color: #2d6cdf;
@@ -370,7 +379,7 @@ _SET_UP = ("virtual_camera", "show_more", "camera_name")
 _DEFAULTS = {
     key: copy.deepcopy(getattr(modules.globals, key))
     for key in (*_SWITCHES, "live_async_swap", "fp_ui", "capture_resolution", "det_size",
-                "swap_model", "tuned", "camera_name")
+                "swap_model", "tuned", "camera_name", "cloud_model", "cloud_minutes")
 }
 
 
@@ -386,6 +395,8 @@ def save_switch_states():
         det_size=g.det_size,
         swap_model=g.swap_model,
         camera_name=g.camera_name,
+        cloud_model=g.cloud_model,      # which model; the key is in the keychain (modules.cloud), never here
+        cloud_minutes=g.cloud_minutes,
         source_paths=[p for p in photos if p],  # so the next start needs only the webcam button
         tuned=dict(g.tuned),  # a copy: Live's thread adds to it
     )
@@ -448,6 +459,11 @@ def load_switch_states():
         g.tuned = {**{key: on for key, on in state["tuned"].items() if isinstance(on, bool)}, **g.tuned}
     if isinstance(state.get("camera_name"), str):
         g.camera_name = state["camera_name"]
+    from modules import cloud
+    if state.get("cloud_model") in ("", *cloud.MODELS):
+        g.cloud_model = state["cloud_model"]
+    if state.get("cloud_minutes") in cloud.MINUTES:
+        g.cloud_minutes = int(state["cloud_minutes"])
     photos = state.get("source_paths")
     if g.source_path is None and isinstance(photos, list):  # a photo given on the command line wins
         photos = [p for p in photos if isinstance(p, str) and is_image(p)]
@@ -703,6 +719,11 @@ def build_label() -> str:
 def hardware_line() -> str:
     """What runs the swap on this computer: the line to send with a report."""
     from modules.processors.frame import face_swapper
+    if modules.globals.cloud_model:
+        from modules import cloud
+        model = modules.globals.cloud_model
+        return (f"Cloud model: {cloud.MODELS[model]['name']} at reactor.inc, about "
+                f"${cloud.per_minute(model):.2f} a minute. The swap is not made on this computer.")
     notes = [face_swapper.STATUS_NOTES.get("swap")]
     if modules.globals.occlusion_mask:
         notes.append(face_swapper.STATUS_NOTES.get("mask"))
@@ -769,6 +790,7 @@ class MainWindow(QMainWindow):
         self.btn_reset.clicked.connect(self._on_reset)
         column.addWidget(self.btn_reset)
         column.addWidget(self._build_picture_card())
+        column.addWidget(self._build_cloud_card())
         column.addWidget(self._build_sliders_card())
         column.addWidget(self._build_file_card())
         footer = QLabel(_("Based on Deep-Live-Cam"))
@@ -1018,6 +1040,187 @@ class MainWindow(QMainWindow):
              "but loses faces further from the camera.")
         return card
 
+    # ── more options: a cloud model in place of this computer ────────────
+
+    def _build_cloud_card(self) -> QGroupBox:
+        from modules import cloud
+        card = QGroupBox(_("Cloud model (optional, paid)"))
+        column = QVBoxLayout(card)
+        column.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel(_("Where the swap is made")))
+        self._cloud_choices = ["", *cloud.MODELS]
+        self.cb_cloud = _Menu()
+        self.cb_cloud.setAccessibleName(_("Where the swap is made"))
+        self.cb_cloud.addItem(_("On this computer (free, private)"))
+        for name, model in cloud.MODELS.items():
+            self.cb_cloud.addItem(f"{model['name']}: in the cloud, about ${cloud.per_minute(name):.2f} a minute")
+        # May be narrower than its longest entry: that one alone made the page wider than the window.
+        self.cb_cloud.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_cloud.setMinimumContentsLength(20)
+        self.cb_cloud.setCurrentIndex(self._cloud_choices.index(modules.globals.cloud_model))
+        self.cb_cloud.currentIndexChanged.connect(self._on_cloud_change)
+        row.addWidget(self.cb_cloud, 1)
+        column.addLayout(row)
+        self._cloud_info = _help("")
+        column.addWidget(self._cloud_info)
+
+        # Shown once a cloud model is chosen: the key, and the limit on what a start can cost.
+        self._cloud_details = QWidget()
+        details = QVBoxLayout(self._cloud_details)
+        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(6)
+        key_row = QHBoxLayout()
+        self.ed_cloud_key = QLineEdit()
+        self.ed_cloud_key.setEchoMode(QLineEdit.EchoMode.Password)  # never readable on a shared screen
+        self.ed_cloud_key.setPlaceholderText(_("Paste your Reactor API key here (it starts with rk_)"))
+        self.ed_cloud_key.setAccessibleName(_("Reactor API key"))
+        self.btn_cloud_get = QPushButton(_("Get a key"))
+        self.btn_cloud_get.setObjectName("secondary")
+        self.btn_cloud_get.setToolTip(_("Opens reactor.inc in your browser: create an account or sign in, "
+                                        "click your user icon, open API Keys, create a key."))
+        self.btn_cloud_get.clicked.connect(lambda: webbrowser.open(cloud.KEYS_PAGE))
+        self.btn_cloud_key = QPushButton(_("Check and save"))
+        self.btn_cloud_key.setObjectName("secondary")
+        self.btn_cloud_key.clicked.connect(self._on_cloud_key)
+        self.btn_cloud_forget = QPushButton(_("Forget"))
+        self.btn_cloud_forget.setObjectName("secondary")
+        self.btn_cloud_forget.setToolTip(_("Removes the saved key from this computer."))
+        self.btn_cloud_forget.clicked.connect(self._on_cloud_forget)
+        details.addWidget(self.ed_cloud_key)  # a row of its own: with the buttons it is wider than the window
+        key_row.addWidget(self.btn_cloud_get)
+        key_row.addWidget(self.btn_cloud_key)
+        key_row.addWidget(self.btn_cloud_forget)
+        details.addLayout(key_row)
+        self._cloud_key_label = _help("")
+        details.addWidget(self._cloud_key_label)
+
+        limit_row = QHBoxLayout()
+        limit_row.addWidget(QLabel(_("Stop by itself after")))
+        self.cb_cloud_minutes = _Menu()
+        self.cb_cloud_minutes.setAccessibleName(_("Stop by itself after"))
+        self.cb_cloud_minutes.addItems([f"{minutes} minutes" for minutes in cloud.MINUTES])
+        self.cb_cloud_minutes.setCurrentIndex(cloud.MINUTES.index(modules.globals.cloud_minutes))
+        self.cb_cloud_minutes.currentIndexChanged.connect(
+            lambda i: (setattr(modules.globals, "cloud_minutes", cloud.MINUTES[i]), save_switch_states(),
+                       self._show_cloud()))
+        limit_row.addWidget(self.cb_cloud_minutes, 1)
+        details.addLayout(limit_row)
+        self._cloud_limit_label = _help("")
+        details.addWidget(self._cloud_limit_label)
+        column.addWidget(self._cloud_details)
+        self._show_cloud()
+        return card
+
+    def _show_cloud(self, key_note: str = "") -> None:
+        """The cloud card and the Start button, as they read for the model now chosen."""
+        from modules import cloud
+        model = modules.globals.cloud_model
+        self._cloud_details.setVisible(bool(model))
+        if hasattr(self, "_hardware_label"):
+            self._hardware_label.setText(hardware_line())
+        if not model:
+            self.btn_live.setText("3. " + _label("Start webcam", "Live"))
+            self._cloud_info.setText(_(
+                "The face is swapped on this computer: free, private, the face only. The cloud "
+                "models in this menu replace the whole person instead, on rented hardware, for money."))
+            return
+        a_minute = cloud.per_minute(model)
+        # Short: a longer line made the whole page wider than the window.
+        self.btn_live.setText(f"3. Start webcam (cloud: ${a_minute:.2f} a minute)")
+        self._cloud_info.setText(
+            "What it does: replaces the whole person in the picture (face, hair, body and usually "
+            "the clothes) with the person in your face photo, the way Decart's Lucy does. The swap "
+            "on this computer changes the face only.\n"
+            f"Cost: about ${a_minute:.2f} a minute (${a_minute * 60:.2f} an hour), paid by you to Reactor "
+            "(reactor.inc) from your own account. You pay from the moment Reactor has a machine ready "
+            "for you, a few seconds before the first picture, until the preview window is closed, also "
+            "while nothing moves. Waiting for a machine is free.\n"
+            "Limits: your camera video and the first face photo are sent to Reactor while it is on. "
+            f"Expect a delay and a smaller picture. {cloud.MODELS[model]['note']} No sound is sent. "
+            "Reactor checks photos and ends a session that breaks its rules, which forbid copying a "
+            "real person without their consent. The mask, the sliders, Smooth mode and the switches "
+            "for several people do not apply. We have not yet run it with a real account ourselves.")
+        most = a_minute * modules.globals.cloud_minutes
+        self._cloud_limit_label.setText(
+            f"A webcam left on cannot run up a bill: one start costs about ${most:.2f} at most. "
+            "Reactor is told the same limit and ends the session itself.")
+        source = cloud.key_source() if cloud.installed() else ""
+        if not cloud.installed():
+            python = "venv\\Scripts\\python" if sys.platform == "win32" else "venv/bin/python"
+            key_note = ("One more install is needed first. In the app's folder run: "
+                        f"{python} -m pip install -r requirements-cloud.txt (see the README), "
+                        "then start the app again.")
+        elif source == "environment":
+            key_note = (f"The key comes from {cloud.KEY_ENV}, set before the app was started. "
+                        "Remove that setting to use a key saved here.")
+        elif not key_note:
+            key_note = {
+                "keychain": "A key is saved in this computer's keychain, never in the app's folder.",
+                "this run": "A key is in use until you close the app: this computer has no keychain "
+                            "to keep it in.",
+            }.get(source, "No key yet. 'Get a key' opens Reactor: create an account or sign in, click "
+                          "your user icon, open API Keys, create a key and paste it here. Reactor "
+                          "says a new account starts with a small free balance.")
+        self._cloud_key_label.setText(key_note)
+        for widget in (self.ed_cloud_key, self.btn_cloud_key, self.btn_cloud_forget):
+            widget.setEnabled(cloud.installed() and source != "environment")
+
+    def _on_cloud_change(self, index: int) -> None:
+        modules.globals.cloud_model = self._cloud_choices[index]
+        if modules.globals.cloud_model:
+            close_mapper_window()  # its own start button would start a cloud session unchecked
+        save_switch_states()
+        self._show_cloud()
+        if not _end_cloud_session_not_chosen() and _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible():
+            update_status("Used from the next start: close the preview window, then click Start webcam.")
+
+    def _on_cloud_key(self) -> None:
+        """Asks Reactor whether it takes the key (free), then keeps it."""
+        from modules import cloud
+        value, model = self.ed_cloud_key.text().strip(), modules.globals.cloud_model
+        if not value or not model:
+            self._show_cloud("Paste the key into the box first.")
+            return
+        self._show_cloud("Asking Reactor whether it accepts the key...")
+        self.btn_cloud_key.setEnabled(False)  # after the line above, which switches it on; the answer does again
+
+        def checked(problem) -> None:
+            if problem is None:  # the check itself failed: update_status said why
+                problem = "The key could not be checked."
+            if problem:
+                self._show_cloud(problem)
+                return
+            kept = cloud.keep_key(value)
+            self.ed_cloud_key.clear()
+            self._show_cloud("Reactor accepts the key. It is saved in this computer's keychain." if kept
+                             else "Reactor accepts the key. This computer has no keychain to save it "
+                                  "in, so it lasts until you close the app.")
+
+        _in_background(lambda: cloud.check_key(value, model), checked)
+
+    def _on_cloud_forget(self) -> None:
+        from modules import cloud
+        cloud.keep_key("")
+        self.ed_cloud_key.clear()
+        self._show_cloud(
+            "The key could not be removed from this computer's keychain. Remove the entry 'faceswapper' "
+            "in Keychain Access (Mac) or Credential Manager (Windows)."
+            if cloud.key_source() == "keychain" else "")
+
+    def _cloud_not_ready(self) -> str:
+        """What is still missing before a cloud session can start; "" when nothing is."""
+        from modules import cloud
+        source = modules.globals.source_path
+        if not cloud.installed():
+            return "The cloud model needs one more install: see 'Cloud model' under More options."
+        if not source or not is_image(source):
+            return "Choose a face photo first (step 1)."
+        if not cloud.key():
+            return "Enter your Reactor key first: More options, Cloud model."
+        return ""
+
     # ── more options: fine tuning ────────────────────────────────────────
 
     def _build_sliders_card(self) -> QGroupBox:
@@ -1141,6 +1344,7 @@ class MainWindow(QMainWindow):
             self._on_swap_model_change(modules.globals.swap_model)
         else:
             update_status("Back to the recommended settings.")
+        _end_cloud_session_not_chosen()
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):
@@ -1197,6 +1401,9 @@ class MainWindow(QMainWindow):
             save_switch_states()  # remembered for the next start
             if len(images) > 1:
                 self.set_status(_("{n} source photos: their faces are averaged into one.").format(n=len(images)))
+            if _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible() and _WEBCAM_PREVIEW.cloud_model:
+                # The cloud model got its photo when it started.
+                update_status("Used from the next start: close the preview window, then click Start webcam.")
         elif not paths:
             return
         else:
@@ -1429,11 +1636,20 @@ class MainWindow(QMainWindow):
         if (_WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible()
                 and _WEBCAM_PREVIEW.camera_index == camera_index
                 and _WEBCAM_PREVIEW.resolution == tuple(modules.globals.capture_resolution)
-                and not modules.globals.map_faces):
+                and _WEBCAM_PREVIEW.cloud_model == modules.globals.cloud_model
+                and (modules.globals.cloud_model or not modules.globals.map_faces)):
             # Already live on this camera as asked (or a second click arrived
             # while it was starting): show it rather than restart it.
             _WEBCAM_PREVIEW.raise_()
             _WEBCAM_PREVIEW.activateWindow()
+            return
+        if modules.globals.cloud_model:  # the swap is made at Reactor: no model of this computer is needed
+            problem = self._cloud_not_ready()
+            if problem:
+                update_status(problem)
+                return
+            save_switch_states()
+            _open_webcam_preview(camera_index)
             return
         if _LIVE_MAPPER is not None and _LIVE_MAPPER.isVisible():
             update_status("Source x Target Mapper is already open.")
@@ -1898,10 +2114,104 @@ class _ProcessingWorker(QThread):
             virtual_cam.close()
 
 
+def _end_cloud_session_not_chosen() -> bool:
+    """Closes the preview when it runs a cloud model that is no longer the one
+    chosen: it would go on sending the camera and costing money behind a window
+    that says otherwise. Its worker ends the session and says what it cost."""
+    preview = _WEBCAM_PREVIEW
+    if (preview is not None and preview.isVisible() and preview.cloud_model
+            and preview.cloud_model != modules.globals.cloud_model):
+        preview.close()
+        return True
+    return False
+
+
+class _CloudWorker(QThread):
+    """Live through a cloud model (modules.cloud) in place of _ProcessingWorker:
+    camera frames go up and the model's pictures come back. Until the first one
+    arrives the preview and the virtual camera show a notice and never the
+    camera picture, which would be the real face."""
+
+    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float):
+        super().__init__()
+        self._cq = capture_queue
+        self._pq = processed_queue
+        self._stop = stop_event
+        self._fps = camera_fps
+
+    def run(self) -> None:
+        import asyncio
+        from modules import cloud
+        width, height = modules.globals.capture_resolution
+        virtual_cam = None  # None = not opened yet, False = failed this session (said once)
+
+        def show(frame: np.ndarray) -> None:
+            nonlocal virtual_cam
+            if modules.globals.live_mirror:
+                frame = cv2.flip(frame, 1)
+            if modules.globals.virtual_camera and virtual_cam is not False:
+                try:
+                    if virtual_cam is None:
+                        import pyvirtualcam
+                        virtual_cam = pyvirtualcam.Camera(width=width, height=height, fps=round(self._fps) or 30,
+                                                          fmt=pyvirtualcam.PixelFormat.BGR)
+                    out = frame
+                    if frame.shape[:2] != (height, width):
+                        # The model chooses its own picture size and the virtual camera keeps
+                        # one: fitted inside it with dark edges, not stretched.
+                        fit = min(width / frame.shape[1], height / frame.shape[0])
+                        small = cv2.resize(frame, (max(1, round(frame.shape[1] * fit)),
+                                                   max(1, round(frame.shape[0] * fit))))
+                        out = np.zeros((height, width, 3), np.uint8)
+                        y, x = (height - small.shape[0]) // 2, (width - small.shape[1]) // 2
+                        out[y:y + small.shape[0], x:x + small.shape[1]] = small
+                    virtual_cam.send(np.ascontiguousarray(out))
+                except Exception as e:
+                    update_status(f"'Show it in Zoom, Meet, Teams' is not working (no virtual camera): {e}")
+                    if virtual_cam:
+                        virtual_cam.close()
+                    virtual_cam = False
+            elif not modules.globals.virtual_camera:  # switched off meanwhile; on again tries afresh
+                if virtual_cam:
+                    virtual_cam.close()
+                virtual_cam = None
+            try:
+                self._pq.put_nowait(frame)
+            except queue.Full:
+                try:
+                    self._pq.get_nowait()
+                    self._pq.put_nowait(frame)
+                except (queue.Empty, queue.Full):
+                    pass
+
+        # True before and after the cost starts (the main window says which).
+        text, font = "Waiting for the cloud model's picture...", cv2.FONT_HERSHEY_SIMPLEX
+        size = min(1.2, 1.2 * (width - 80) / cv2.getTextSize(text, font, 1.2, 2)[0][0])
+        notice = np.zeros((height, width, 3), np.uint8)
+        cv2.putText(notice, text, (40, height // 2), font, size, (230, 230, 230), 2)
+        show(cv2.flip(notice, 1) if modules.globals.live_mirror else notice)  # show() mirrors it back: readable
+        # Not asyncio.run: at its end that waits for a key exchange still on its way (up
+        # to 30 s on a stalled network), and the window waits for this thread when it closes.
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(
+                cloud.live(modules.globals.cloud_model, cloud.key(), modules.globals.source_path,
+                           self._cq, show, self._stop, update_status, modules.globals.cloud_minutes))
+        except Exception as error:
+            traceback.print_exc()
+            update_status(f"The cloud model could not run: {error}")
+        finally:
+            loop.close()
+            if virtual_cam:
+                virtual_cam.close()
+            self._stop.set()  # the session is over, so the preview closes (its _tick sees this)
+
+
 class WebcamPreviewWindow(QWidget):
     def __init__(self, camera_index: int):
         super().__init__()
         self.camera_index = camera_index
+        self.cloud_model = modules.globals.cloud_model
         self.resolution = tuple(modules.globals.capture_resolution)
         self.setWindowTitle("Live Preview")
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
@@ -1939,7 +2249,8 @@ class WebcamPreviewWindow(QWidget):
         self._capture_worker = _CaptureWorker(
             self._cap, self._capture_queue, self._stop_event
         )
-        self._processing_worker = _ProcessingWorker(
+        worker = _CloudWorker if self.cloud_model else _ProcessingWorker
+        self._processing_worker = worker(
             self._capture_queue, self._processed_queue, self._stop_event, camera_fps
         )
         self._capture_worker.start()

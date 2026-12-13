@@ -54,6 +54,8 @@ show_fps: bool = False
 # Smooth mode: run the swap model off the live loop (see AsyncLiveSwapper).
 # "auto" does it only where the swap model is too slow to keep up (face_swapper.live_needs_smooth).
 live_async_swap: bool | str = "auto"  # True, False or "auto"
+cloud_model: str = ""            # "" = the swap is made on this computer; else a name in modules.cloud.MODELS
+cloud_minutes: int = 10          # a cloud session stops by itself after this long (modules.cloud.MINUTES)
 virtual_camera: bool = False     # Also send live frames to a system virtual camera (pyvirtualcam)
 
 # Choices the app made for this machine from a speed it measured, kept so the
