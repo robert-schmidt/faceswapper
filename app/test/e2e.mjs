@@ -41,7 +41,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const gone = async (pid, ms) => { for (const t = Date.now(); Date.now() - t < ms;) { if (!alive(pid)) return true; await new Promise((r) => setTimeout(r, 250)); } return !alive(pid); };
 // the test's app-data folders (up to 2 GB after an install) go when it ends; the screenshots stay
 const tidy = () => {
-  for (const name of ['use', 'early', 'crash', 'fresh', 'install', 'smoke']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+  for (const name of ['use', 'early', 'crash', 'fresh', 'install', 'smoke']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') try { fs.rmSync(path.join(tmp, name), { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }); } catch { /* Windows: an engine that is still ending holds its files */ }
   try { fs.rmdirSync(tmp); } catch { /* it holds the screenshots or the kept install */ }
 };
 // the copies of the models onnxruntime keeps in the temp folder on a Mac, by the engine that made them
@@ -50,7 +50,7 @@ const fail = (why, err = '') => { console.log(`e2e FAILED: ${why}`); if (err) co
 
 // 0. on a clean machine: the app installs everything by itself, the real engine starts on it, the app quits and the engine with it
 if (smoke) {
-  const s = spawnSync(electron, [path.join(here, '..')], { env: env('smoke', { FACESWAPPER_APP_NO_CHECKOUT: '1' }), encoding: 'utf8', timeout: 2400000 });
+  const s = spawnSync(electron, [path.join(here, '..')], { env: env('smoke', { FACESWAPPER_APP_NO_CHECKOUT: '1', FACESWAPPER_ENGINE_STUCK_S: '420' }), encoding: 'utf8', timeout: 2400000 });
   console.log(said(s.stdout));
   if (s.status !== 0) fail(`the app on a clean machine (exit ${s.status}${s.error ? `, ${s.error.message}` : ''})`, `${s.stdout || ''}\n${s.stderr || ''}`);
   const engine = +(/e2e engine pid (\d+)/.exec(s.stdout) || [])[1];

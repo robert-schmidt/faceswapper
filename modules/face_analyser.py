@@ -50,7 +50,7 @@ def get_face_analyser() -> Any:
                 from modules.processors.frame._onnx_enhancer import (
                     build_provider_config,
                 )
-                from modules.model_downloader import ensure_insightface_pack
+                from modules.model_downloader import ensure_insightface_pack, insightface_root
 
                 # Without the whole pack insightface fails with a bare
                 # AssertionError, or (no recognition model) swaps nothing.
@@ -62,6 +62,7 @@ def get_face_analyser() -> Any:
                 providers = build_provider_config()
                 analyser = insightface.app.FaceAnalysis(
                     name='buffalo_l',
+                    root=insightface_root(),  # the folder the pack was just checked in
                     providers=providers,
                     allowed_modules=['detection', 'recognition', 'landmark_2d_106']
                 )

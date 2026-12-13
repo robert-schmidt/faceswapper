@@ -10,7 +10,9 @@ const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const ABOUT = require('./about.json');
 
-if (process.env.FACESWAPPER_APP_DATA) app.setPath('userData', process.env.FACESWAPPER_APP_DATA);  // tests keep their own settings
+// FACESWAPPER_APP_DATA (another data folder) and FACESWAPPER_APP_HIDE (no window) also work in a built app: it is how a
+// build is tried out without touching the person's own installation or screen. The other test switches are development only.
+if (process.env.FACESWAPPER_APP_DATA) app.setPath('userData', process.env.FACESWAPPER_APP_DATA);
 // One app for one data folder: a second one would start a second engine on the same camera, settings and installation.
 if (!app.requestSingleInstanceLock()) { app.exit(0); return; }
 app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
@@ -60,7 +62,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: t
 
 // ---- tools are found the way a terminal finds them: an app started from the Dock gets a bare PATH
 async function findPath() {
-  if (process.env.FACESWAPPER_APP_PATH) { PATH = process.env.FACESWAPPER_APP_PATH; return; }  // tests: a machine with nothing installed
+  if (DEV && process.env.FACESWAPPER_APP_PATH) { PATH = process.env.FACESWAPPER_APP_PATH; return; }  // tests: a machine with nothing installed
   const homeDir = os.homedir();
   const extra = WIN
     ? [path.join(homeDir, '.local', 'bin'), path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links')]
@@ -201,7 +203,9 @@ function startEngine() {
   }
   const child = spawn(cmd[0], cmd.slice(1), { cwd: home(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],  // its input stays open: it stops when that closes
     // SKIP_AUTH: OpenCV neither asks macOS for the camera nor waits for the answer; the app has asked by then (cameraRefused)
-    env: env({ QT_QPA_PLATFORM: 'offscreen', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', OPENCV_AVFOUNDATION_SKIP_AUTH: '1' }) });
+    // INSIGHTFACE_ROOT: in a built app its models go into the app's folder too, not into ~/.insightface (modules/model_downloader.py)
+    env: env({ QT_QPA_PLATFORM: 'offscreen', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', OPENCV_AVFOUNDATION_SKIP_AUTH: '1',
+      ...(DEV ? {} : { FACESWAPPER_INSIGHTFACE_ROOT: data('insightface') }) }) });
   const mine = engine = { child, door: null, lines: [], ended: null, asked: false };
   const hear = () => {  // each stream its own unfinished line: a progress line of one must never swallow the door of the other
     let part = '';
@@ -233,15 +237,17 @@ function sweep(pid) {
     }
   } catch { /* the temp folder is the system's to clear in the end */ }
 }
-// The copy the packaged app runs: replaced when the app's version changes; the models beside it stay.
+// The copy the packaged app runs: replaced when the app is another build; the models beside it stay.
 function shipCode() {
   const stamp = code('.version');
+  // the version and the time the app's own files were packed: two builds with one version number are told apart
+  const want = `${app.getVersion()} ${fs.statSync(path.join(process.resourcesPath, 'app.asar')).mtimeMs}`;
   let have = '';
   try { have = fs.readFileSync(stamp, 'utf8'); } catch { /* first start */ }
-  if (have === app.getVersion()) return;
+  if (have === want) return;
   for (const part of ['modules', 'locales']) fs.rmSync(code(part), { recursive: true, force: true });  // no file an update dropped stays behind
   fs.cpSync(SHIPPED, code(), { recursive: true, filter: (from) => from !== WHEELS });  // the wheels are installed from where they are
-  fs.writeFileSync(stamp, app.getVersion());
+  fs.writeFileSync(stamp, want);
 }
 async function ask(what, body) {
   if (!engine?.door) throw new Error('The engine is not running. Open Setup to start it.');
@@ -276,6 +282,9 @@ async function cameraRefused() {
 // it is installed when the person presses "Restart to update" or next quits, never in the middle of something.
 function updates() {
   if (DEV || !fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'))) return;
+  // ponytail: opened from the disk image or from Downloads, macOS runs the app from a read-only place and no update can
+  // be installed: said in About, with what to do. app.moveToApplicationsFolder() could offer to do it for the person.
+  if (MAC && !app.isInApplicationsFolder()) { update = { state: 'place' }; return; }
   updater = require('electron-updater').autoUpdater;
   updater.logger = null;
   const say = (s) => { update = s; win?.webContents.send('update', s); };

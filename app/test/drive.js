@@ -64,7 +64,7 @@ module.exports = async (win, app, asked, the) => {
     }
     await shot('1-loading');
     const began = Date.now();
-    await until('the engine', `S.phase === 'ready' || S.phase === 'stopped'`, scenario === 'smoke' ? 1500000 : 180000);  // a first start downloads the models, about 1 GB
+    await until('the engine', `S.phase === 'ready' || S.phase === 'stopped'`, scenario === 'smoke' ? 900000 : 180000);  // a first start downloads the models, about 1 GB
     if (await js(`return S.phase`) !== 'ready') throw new Error(`the engine stopped: ${the.engine()?.ended}`);
     console.log(`e2e engine pid ${the.engine().child.pid}, ready after ${Math.round((Date.now() - began) / 1000)} s`);
     if (scenario === 'smoke') {  // a clean machine and the real program, no clip: what it installed runs, and says on what
@@ -156,7 +156,7 @@ module.exports = async (win, app, asked, the) => {
     app.quit();  // as a person quits: the engine is asked to stop first
   } catch (e) {
     console.log('e2e FAILED:', e.message);
-    console.log('e2e the engine last said:\ne2e   ' + (the.engine()?.lines.slice(-8).join('\ne2e   ') || 'nothing'));
+    console.log('e2e the engine last said:\ne2e   ' + (the.engine()?.lines.slice(scenario === 'smoke' ? -80 : -8).join('\ne2e   ') || 'nothing'));
     await shot('failed').catch(() => {});
     app.exit(1);
   }

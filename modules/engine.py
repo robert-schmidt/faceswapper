@@ -13,6 +13,7 @@ their words and their settings file, so the two cannot drift apart.
 ponytail: the app drives the hidden window. If the Qt window is ever retired,
 move its handlers into a module without widgets and call that from here.
 """
+import faulthandler
 import glob
 import hmac
 import json
@@ -243,13 +244,23 @@ def _leave(code: int) -> None:
     os._exit(code)
 
 
-def _until_the_app_is_gone() -> None:
+def _own_the_pipe() -> int:
+    """Moves the app's pipe off this program's standard input, which is left empty, and returns the pipe.
+    What this program starts (git, ffmpeg) inherits its standard input. On Windows a program that
+    inherits a pipe which a thread here is waiting on hangs at its own start, and so does the wait for it:
+    the engine never got ready in a checkout, and a video would never have been written."""
+    pipe = os.dup(0)  # a copy nothing else inherits
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    return pipe
+
+
+def _until_the_app_is_gone(pipe: int) -> None:
     """The app holds this program's input open. When that closes (the app quit, or crashed)
     this stops too: a camera, or a paid cloud session, must not run on with nothing to stop it."""
     try:
-        # The bare file, not sys.stdin: a thread waiting inside sys.stdin's own read holds
-        # its lock, and Python then cannot close it when this program ends.
-        while os.read(sys.stdin.fileno(), 4096):
+        while os.read(pipe, 4096):
             pass
     except Exception:
         pass
@@ -390,7 +401,10 @@ def open_door() -> str:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # nothing of the window ever shows
     server = _Server(("127.0.0.1", 0), _Door)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=_until_the_app_is_gone, daemon=True).start()
+    threading.Thread(target=_until_the_app_is_gone, args=[_own_the_pipe()], daemon=True).start()
+    stuck = float(os.environ.get("FACESWAPPER_ENGINE_STUCK_S") or 0)
+    if stuck:  # a test on a machine nobody can look into: where every thread is, if this is still loading by then
+        faulthandler.dump_traceback_later(stuck, file=sys.stderr)
     address = f"http://127.0.0.1:{server.server_address[1]}/{_TOKEN}"
     print(f"ENGINE {address}", flush=True)
     return address
@@ -410,3 +424,4 @@ def attach() -> None:
     timer.start(500)
     _look()
     _CALLER = caller
+    faulthandler.cancel_dump_traceback_later()

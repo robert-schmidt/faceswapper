@@ -54,11 +54,15 @@
         "filter": [
           "*.whl"
         ]
+      },
+      {
+        "from": "build/insightface-LICENSE.txt",
+        "to": "engine/wheels/insightface-LICENSE.txt"
       }
     ],
     "electronFuses": {
       "runAsNode": false,
-      "enableCookieEncryption": true,
+      "enableCookieEncryption": false,
       "enableNodeOptionsEnvironmentVariable": false,
       "enableNodeCliInspectArguments": false,
       "enableEmbeddedAsarIntegrityValidation": true,
@@ -85,9 +89,23 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
-        "NSCameraUsageDescription": "faceswapper shows your camera's picture with another face on it."
+        "NSCameraUsageDescription": "faceswapper shows your camera's picture with another face on it.",
+        "NSDownloadsFolderUsageDescription": "faceswapper opens the photo or video you chose there, and saves the swapped file where you say.",
+        "NSDesktopFolderUsageDescription": "faceswapper opens the photo or video you chose there, and saves the swapped file where you say.",
+        "NSDocumentsFolderUsageDescription": "faceswapper opens the photo or video you chose there, and saves the swapped file where you say."
       },
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "forceCodeSigning": true,
+      "extraResources": [
+        {
+          "from": "node_modules/electron/dist/LICENSE",
+          "to": "LICENSE.electron.txt"
+        },
+        {
+          "from": "node_modules/electron/dist/LICENSES.chromium.html",
+          "to": "LICENSES.chromium.html"
+        }
+      ]
     },
     "win": {
       "target": [
@@ -97,8 +115,7 @@
             "x64"
           ]
         }
-      ],
-      "verifyUpdateCodeSignature": false
+      ]
     },
     "nsis": {
       "oneClick": false,

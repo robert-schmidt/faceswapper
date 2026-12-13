@@ -196,6 +196,7 @@ const UPDATE = {
   downloading: (u) => `Version ${u.version} is downloading: ${u.percent}%.`,
   ready: (u) => `Version ${u.version} is downloaded. It is installed when the app next starts.`,
   failed: (u) => `Could not look for a newer version just now. ${u.error || ''}`,
+  place: () => 'faceswapper updates itself once it is in the Applications folder: drag it there and open it again.',
 };
 function update(u) {
   $('#update').hidden = u.state !== 'ready';

@@ -181,12 +181,18 @@ def ensure_any(names: List[str]) -> Optional[str]:
 INSIGHTFACE_USED = ("det_10g.onnx", "w600k_r50.onnx", "2d106det.onnx")
 
 
+def insightface_root() -> str:
+    """Where insightface keeps its models: its own ~/.insightface, or the folder the desktop app names,
+    so that everything the app downloads is in the app's folder."""
+    return os.environ.get("FACESWAPPER_INSIGHTFACE_ROOT") or os.path.join(os.path.expanduser("~"), ".insightface")
+
+
 def ensure_insightface_pack(name: str = "buffalo_l") -> bool:
     members = [n for n in MODEL_SIZES if n.startswith(f"{name}/") and n.endswith(INSIGHTFACE_USED)]
     if not members:
         return False
 
-    dest_dir = os.path.join(os.path.expanduser("~"), ".insightface", "models", name)
+    dest_dir = os.path.join(insightface_root(), "models", name)
     if all(is_present(member, dest_dir) for member in members):
         return True
 

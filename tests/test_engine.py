@@ -354,24 +354,47 @@ class EngineTest(unittest.TestCase):
             self.assertEqual(json.load(file)["camera_name"], "Camera 0")
 
     def test_when_the_app_is_gone_everything_is_ended(self):
-        def gone():  # this program's input, a real pipe, with the app's end of it closed
+        def gone():  # the pipe from the app, with the app's end of it closed
             ours, theirs = os.pipe()
             os.close(theirs)
-            return open(ours)
+            return ours
 
         # The watchdog is stood in for: the real one would end the test run 40 seconds later.
-        with gone() as stdin, patch.object(sys, "stdin", stdin), patch.object(engine, "_quit") as quit_, \
-             patch.object(engine.threading, "Timer") as watchdog:
-            _while_qt_runs(engine._until_the_app_is_gone)
+        with patch.object(engine, "_quit") as quit_, patch.object(engine.threading, "Timer") as watchdog:
+            _while_qt_runs(lambda: engine._until_the_app_is_gone(gone()))
         quit_.assert_called_once()
         watchdog.assert_called_once_with(engine.QUIT_WAIT_S, engine._leave, [1])  # if the window never answers
         watchdog.return_value.start.assert_called_once()
         # While the models are still loading there is nothing to end: it just stops.
-        with gone() as stdin, patch.object(sys, "stdin", stdin), patch.object(engine, "_CALLER", None), \
-             patch.object(os, "_exit", side_effect=SystemExit) as exit_:
+        with patch.object(engine, "_CALLER", None), patch.object(os, "_exit", side_effect=SystemExit) as exit_:
             with self.assertRaises(SystemExit):
-                engine._until_the_app_is_gone()
+                engine._until_the_app_is_gone(gone())
         exit_.assert_called_once_with(0)
+
+    def test_a_program_started_while_waiting_on_the_app_does_not_inherit_its_pipe(self):
+        # On Windows git and ffmpeg hung at their start, and the engine with them: they inherited the pipe
+        # that a thread here was reading. So the pipe is moved away and the standard input left empty.
+        import subprocess
+        import threading
+        before, (ours, theirs) = os.dup(0), os.pipe()
+        try:
+            os.dup2(ours, 0)  # as the app starts this program: its pipe is the standard input
+            os.close(ours)
+            pipe = engine._own_the_pipe()
+            self.assertFalse(os.get_inheritable(pipe))
+            self.assertEqual(os.read(0, 1), b"")  # the standard input is empty now
+            waiting = threading.Thread(target=os.read, args=[pipe, 1], daemon=True)
+            waiting.start()
+            done = subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.stdout.strip(), "''")
+            os.write(theirs, b"x")  # and the pipe still reaches the thread that waits on it
+            waiting.join(10)
+            self.assertFalse(waiting.is_alive())
+        finally:
+            os.dup2(before, 0)
+            for fd in (before, theirs):
+                os.close(fd)
 
     def test_a_sudden_end_clears_its_model_copies_from_the_temp_folder(self):
         # onnxruntime only clears them at an orderly end: a killed run left over 1 GB behind each time
@@ -388,6 +411,18 @@ class EngineTest(unittest.TestCase):
 
 class InstallTest(unittest.TestCase):
     """What the app installs by itself has to run without a compiler on the person's computer."""
+
+    def test_the_app_names_the_folder_for_insightface_models(self):
+        # a built app keeps everything it downloads in its own folder; the pack is checked and loaded in the same place
+        from modules import model_downloader
+        with patch.dict(os.environ, {"FACESWAPPER_INSIGHTFACE_ROOT": "/app/folder/insightface"}):
+            self.assertEqual(model_downloader.insightface_root(), "/app/folder/insightface")
+            with patch.object(model_downloader, "is_present", return_value=True) as present:
+                self.assertTrue(model_downloader.ensure_insightface_pack("buffalo_l"))
+            self.assertEqual(present.call_args.args[1], os.path.join("/app/folder/insightface", "models", "buffalo_l"))
+        with patch.dict(os.environ):
+            os.environ.pop("FACESWAPPER_INSIGHTFACE_ROOT", None)
+            self.assertEqual(model_downloader.insightface_root(), os.path.join(os.path.expanduser("~"), ".insightface"))
 
     def test_insightface_without_its_compiled_file_gets_a_stand_in(self):
         # app/build/wheel.mjs builds insightface without the one compiled file, which `import insightface` loads
