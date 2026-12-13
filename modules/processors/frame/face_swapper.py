@@ -25,6 +25,7 @@ import hashlib
 import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import sys
 import time
 
 FACE_SWAPPER = None
@@ -312,6 +313,7 @@ def switch_face_swapper() -> None:
     which keeps swapping until the new one is ready. Run it off the UI thread."""
     global FACE_SWAPPER, _LOADED_FOR
     name = _wanted_model() or SWAPPER_AUTO
+    busy = getattr(sys.modules.get("modules.ui"), "_WEBCAM_PREVIEW", None) is not None  # Live is on
     # Outside the lock: a first use downloads 400 to 560 MB.
     if name in SWAPPER_256 and not _ensure_swapper_256(name):
         update_status(f"Could not download {name}.onnx; the current swap model stays on.", NAME)
@@ -326,6 +328,9 @@ def switch_face_swapper() -> None:
         if FACE_SWAPPER is None or _LOADED_FOR != name:  # an earlier switch may have loaded it
             new = _load_face_swapper(said, wanted)
             if new is not None:
+                # Timed while Live keeps the same hardware busy: its time decides
+                # for this run and is not kept (_timed_idle). The next start times it idle.
+                new.dlc_timed_busy = busy
                 FACE_SWAPPER, _LOADED_FOR = new, _loaded_as(new)
         elif STATUS_NOTES.get("swap"):  # e.g. Auto <-> inswapper_128: already running
             said.append(STATUS_NOTES["swap"])
@@ -503,7 +508,7 @@ def _prefer_256(inswapper: Any, wanted: str) -> tuple:
         candidate = _load_swapper_256(name)
         if candidate is None:
             return inswapper, _inswapper_note(inswapper, f"; {name}.onnx could not be downloaded")
-        ms = _session_pass_ms(candidate.session)
+        ms = candidate.dlc_pass_ms = _session_pass_ms(candidate.session)  # also decides Smooth mode
         where = candidate.session.get_providers()[0]
         return candidate, f"Face swap model: {name} on {where} ({ms:.0f} ms per pass)."
     except Exception as e:
@@ -720,6 +725,59 @@ _OCCLUSION_POOL = ThreadPoolExecutor(thread_name_prefix="occluder")
 _MASK_BESIDE_SWAP = {"CoreMLExecutionProvider", "CPUExecutionProvider"}
 
 
+def _kept(name: str, session: Any, decide: Any, keep: bool = True) -> bool:
+    """A choice this app makes from a speed measured on this machine, made
+    once and then kept (modules.globals.tuned, saved with the window's
+    settings) until the settings are reset. Re-deciding at every start let a
+    machine near a limit change its picture from one start to the next with
+    no setting changed. Kept per hardware that really runs ``session``: a
+    choice made while CUDA had not started must not outlive the driver fix."""
+    try:
+        where = getattr(session, "_underlying", session).get_providers()[0]
+    except Exception:  # not a session (a test's stand-in): what was asked for
+        where = ",".join(modules.globals.execution_providers)
+    key = f"{name}@{where}"
+    tuned = modules.globals.tuned
+    if not isinstance(tuned.get(key), bool):
+        if not keep:
+            return bool(decide())  # for this run only: see _timed_idle
+        tuned[key] = bool(decide())
+    return tuned[key]
+
+
+def _timed_idle(swapper: Any) -> bool:
+    """False for a model that switch_face_swapper timed while Live kept the
+    same hardware busy: what its time decides is used but not kept."""
+    return getattr(swapper, "dlc_timed_busy", False) is not True
+
+
+# Smooth mode on Automatic: Live runs the swap model off its loop
+# (AsyncLiveSwapper) where one pass takes longer than this. With the face
+# search, the mask and the paste that is under about 15 pictures a second,
+# where a smooth picture with the face a moment behind beats a slideshow.
+LIVE_SMOOTH_PASS_MS = 45.0
+
+
+def live_needs_smooth() -> bool:
+    """Whether the loaded swap model is too slow here to swap every Live frame
+    in step, from its pass time measured at load: decided once per model and
+    hardware (_kept). Frame times in Live itself are not used: a busy moment
+    (a video call starting) would switch it on, and it would stay on."""
+    swapper = FACE_SWAPPER
+    if swapper is None:
+        return False
+    try:
+        on_cpu = getattr(swapper.session, "_underlying", swapper.session).get_providers()[0] == "CPUExecutionProvider"
+    except Exception:
+        on_cpu = False
+    pass_ms = getattr(swapper, "dlc_pass_ms", None)  # a CPU is not timed: slower by far
+    if pass_ms is None and not on_cpu:
+        return False  # not timed (DLC_SWAP_BOOST is set): nothing says it is slow
+    name = getattr(swapper, "name", "inswapper_128")
+    return _kept(f"smooth:{name}", swapper.session, lambda: on_cpu or pass_ms > LIVE_SMOOTH_PASS_MS,
+                 _timed_idle(swapper))
+
+
 def _load_occluder(name: str) -> Any:
     import onnxruntime
     from modules.onnx_optimize import optimize_for_coreml
@@ -763,7 +821,7 @@ def get_occluders() -> Any:
                     sessions = [_load_occluder(name) for name in names]
                     pass_ms = _occluder_pass_ms(sessions[0])
                     note = ""
-                    if not OCCLUDER_NAMES and pass_ms <= OCCLUDER_AUTO_BUDGET_MS:
+                    if not OCCLUDER_NAMES and _kept("second_mask", sessions[0], lambda: pass_ms <= OCCLUDER_AUTO_BUDGET_MS):
                         try:
                             sessions.append(_load_occluder(OCCLUDER_AUTO[1]))
                             names.append(OCCLUDER_AUTO[1])
@@ -771,8 +829,8 @@ def get_occluders() -> Any:
                             note = f". {OCCLUDER_AUTO[1]} not added: {e}"
                     status = f"Occlusion mask: {' + '.join(names)} ({pass_ms:.1f} ms per pass){note}"
                     if pass_ms > OCCLUDER_SLOW_MS:
-                        status += (". That is slow on this hardware: switch Occlusion "
-                                   "Mask off for a smoother live preview")
+                        status += (". That is slow on this hardware: under More options, switch 'Keep "
+                                   "hands and objects in front of the face' off for smoother live video")
                     _OCCLUDERS = sessions
                 except Exception as e:
                     status = f"Occlusion mask unavailable: {e}"
@@ -1022,6 +1080,22 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     return target_img
 
 
+# The last failure said and when: one cause is not said on every frame, but
+# again every few seconds while it lasts (other messages overwrite the line).
+_SWAP_FAILURE = (None, 0.0)
+SWAP_FAILURE_REPEAT_S = 5.0
+
+
+def _say_swap_failed(error: Exception) -> None:
+    """The camera picture then shows the real face: say so where it is seen."""
+    global _SWAP_FAILURE
+    print(f"Error during face swap: {error}")
+    said, at = _SWAP_FAILURE
+    if repr(error) != said or time.monotonic() - at > SWAP_FAILURE_REPEAT_S:
+        _SWAP_FAILURE = (repr(error), time.monotonic())
+        update_status(f"The face swap failed, so the camera picture is shown as it is: {error}", NAME)
+
+
 def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     """Optimized face swapping with better memory management and performance."""
     face_swapper = get_face_swapper()
@@ -1070,7 +1144,7 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     except Exception as e:
         if occlusion:
             occlusion[1].cancel()  # no swap to mask: drop the job if it has not started
-        print(f"Error during face swap: {e}")
+        _say_swap_failed(e)
         return temp_frame
 
     if not isinstance(bgr_fake, np.ndarray):
@@ -1116,7 +1190,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
         swapped_frame = _fast_paste_back(temp_frame, bgr_fake, _aimg_dummy, M, occlusion)
 
     except Exception as e:
-        print(f"Error during face swap: {e}")
+        _say_swap_failed(e)
         return original_frame
 
     # --- Post-swap Processing (Masking, Opacity, etc.) ---
@@ -1166,7 +1240,8 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
 class AsyncLiveSwapper:
     """Run the swap model off the live preview's processing thread.
 
-    ``swap()`` never waits for the swap model. It hands the current face crop
+    ``swap()`` does not wait for the swap model once there is a result to
+    paste. It hands the current face crop
     to a background thread, which only ever works on the newest crop, and
     pastes the most recent model output using the *current* frame's alignment
     (the occlusion mask, when on, is computed here on the current frame, so
@@ -1185,15 +1260,28 @@ class AsyncLiveSwapper:
     # distances, and the ratio between the two inter-ocular distances.
     MAX_TARGET_JUMP = 2.0
     MAX_TARGET_SCALE = 1.5
+    # ...between two frames no further apart than this. After a longer gap (a
+    # frame that waited for the model) a head has simply moved that far, and
+    # clearing would make every frame wait a whole pass for as long as it moves.
+    TARGET_JUMP_WINDOW_S = 0.25
+    # With nothing to paste yet (Live just started, the face came back, a new
+    # photo) a frame waits this long at most for the model, as every frame
+    # does without Smooth mode. Passing it through instead showed the real
+    # face for one model pass: 0.2 s on a slow card, most of a second on a CPU.
+    FIRST_RESULT_WAIT_S = 5.0
 
     def __init__(self) -> None:
         self._jobs: queue.Queue = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
+        # Crops are numbered; the model thread says which one it finished last.
+        self._done = threading.Condition(self._lock)
+        self._queued = self._finished = 0
         # Bumped by clear(); a result from an older generation is dropped.
         self._generation = 0
         self._result: Optional[Tuple[Face, np.ndarray]] = None
         # Eye center and inter-ocular distance of the previous target.
         self._last_eyes: Optional[Tuple[np.ndarray, float]] = None
+        self._last_eyes_at = 0.0
         self._thread = threading.Thread(
             target=self._run, name="DLC.ASYNC-SWAP", daemon=True
         )
@@ -1202,7 +1290,8 @@ class AsyncLiveSwapper:
     def swap(self, source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
         """Paste the latest result for ``source_face`` onto ``target_face``.
 
-        Returns ``temp_frame`` unchanged until a first result is ready.
+        Waits for a first result (FIRST_RESULT_WAIT_S at most); returns
+        ``temp_frame`` unchanged if there is none after that.
         """
         # The model thread loads the model; until it has, frames pass through
         # rather than this call waiting for it.
@@ -1230,12 +1319,22 @@ class AsyncLiveSwapper:
         if self._is_new_target(kps):
             self.clear()
         with self._lock:
-            job = (self._generation, face_swapper, source_face, aimg)
+            self._queued += 1
+            mine = self._queued
+            job = (self._generation, face_swapper, source_face, aimg, mine)
             result = self._result
         _put_latest(self._jobs, job)
 
-        # A result made for a previous source image must not be pasted.
-        if result is None or result[0] is not source_face or result[1].shape[0] != face_swapper.input_size[0]:
+        def usable(result) -> bool:
+            # A result made for a previous source image must not be pasted.
+            return (result is not None and result[0] is source_face
+                    and result[1].shape[0] == face_swapper.input_size[0])
+
+        if not usable(result) and self.FIRST_RESULT_WAIT_S:
+            with self._done:
+                self._done.wait_for(lambda: self._finished >= mine, self.FIRST_RESULT_WAIT_S)
+                result = self._result
+        if not usable(result):
             return frame
         return paste_swapped_face(frame, result[1], M, target_face)
 
@@ -1260,10 +1359,12 @@ class AsyncLiveSwapper:
     def _is_new_target(self, kps: np.ndarray) -> bool:
         center = kps[:2].mean(axis=0)
         distance = float(np.linalg.norm(kps[0] - kps[1]))
-        previous = self._last_eyes
-        self._last_eyes = (center, distance)
+        previous, seen_at = self._last_eyes, self._last_eyes_at
+        self._last_eyes, self._last_eyes_at = (center, distance), time.perf_counter()
         if previous is None or previous[1] <= 0 or distance <= 0:
             return previous is not None
+        if self._last_eyes_at - seen_at > self.TARGET_JUMP_WINDOW_S:
+            return False
         scale = distance / previous[1]
         return (
             float(np.linalg.norm(center - previous[0])) > self.MAX_TARGET_JUMP * previous[1]
@@ -1279,20 +1380,22 @@ class AsyncLiveSwapper:
             job = self._jobs.get()
             if job is None:
                 return
-            generation, face_swapper, source_face, aimg = job
+            generation, face_swapper, source_face, aimg, number = job
             with self._lock:
-                if generation != self._generation:
-                    continue
-            try:
-                bgr_fake = _swap_aligned_face(face_swapper, source_face, aimg)
-            except Exception as e:
-                print(f"Error during face swap: {e}")
-                bgr_fake = None
-            with self._lock:
+                current = generation == self._generation
+            bgr_fake = None
+            if current:
+                try:
+                    bgr_fake = _swap_aligned_face(face_swapper, source_face, aimg)
+                except Exception as e:
+                    _say_swap_failed(e)
+            with self._done:
                 if generation == self._generation:
                     # After a failed inference show the unswapped frame, as
                     # swap_face() does, instead of freezing the last result.
                     self._result = None if bgr_fake is None else (source_face, bgr_fake)
+                self._finished = number
+                self._done.notify_all()
 
 
 def _put_latest(jobs: queue.Queue, job: Any) -> None:
@@ -1354,6 +1457,20 @@ def _swap_tiles(face_swapper: Any, source_face: Face, aimg: np.ndarray, k: int) 
     return np.ascontiguousarray(out.reshape(k, k, 128, 128, 3).transpose(2, 0, 3, 1, 4).reshape(128 * k, 128 * k, 3))
 
 
+def keep_live_choices() -> None:
+    """Makes now the choices Live makes from the swap model's speed (Smooth
+    mode, 256 px for close faces), so the window can save them before Live
+    starts. Left to Live's first close face, the 256-px one was never saved
+    and could differ from one start to the next."""
+    swapper = FACE_SWAPPER
+    pass_ms = getattr(swapper, "dlc_pass_ms", None)
+    if swapper is None:
+        return
+    live_needs_smooth()
+    if pass_ms is not None and not isinstance(swapper, _Swapper256) and swapper.input_size[0] == 128:
+        _kept("live_256", swapper.session, lambda: pass_ms <= LIVE_BOOST_PASS_MS, _timed_idle(swapper))
+
+
 def _boost(face_swapper: Any, kps: np.ndarray) -> int:
     """2 to swap this face at 256 px in 4 inswapper passes, else 1 (SWAP_BOOST)."""
     if SWAP_BOOST == "0" or isinstance(face_swapper, _Swapper256) or face_swapper.input_size[0] != 128:
@@ -1363,8 +1480,13 @@ def _boost(face_swapper: Any, kps: np.ndarray) -> int:
         return 1  # drawn under 1.2x 128 px: 128 is enough
     if SWAP_BOOST == "1":
         return 2
-    pass_ms = getattr(face_swapper, "dlc_pass_ms", float("inf"))  # timed at load: _inswapper_note
-    return 2 if pass_ms <= (LIVE_BOOST_PASS_MS if getattr(LIVE_THREAD, "on", False) else FILE_BOOST_PASS_MS) else 1
+    pass_ms = getattr(face_swapper, "dlc_pass_ms", None)  # timed at load: _inswapper_note
+    if pass_ms is None:
+        return 1
+    if getattr(LIVE_THREAD, "on", False):
+        return 2 if _kept("live_256", face_swapper.session, lambda: pass_ms <= LIVE_BOOST_PASS_MS,
+                          _timed_idle(face_swapper)) else 1
+    return 2 if pass_ms <= FILE_BOOST_PASS_MS else 1
 
 
 # --- START: Mac M1-M5 Optimized Face Detection ---
@@ -1411,8 +1533,9 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
     sharpness_value = getattr(modules.globals, "sharpness", 0.0)
     enable_interpolation = getattr(modules.globals, "enable_interpolation", False)
 
-    # Skip copy when no post-processing is active
-    if sharpness_value <= 0.0 and not enable_interpolation:
+    # Skip copy when no post-processing is active (a blend weight of 0 or 1 is no blend)
+    blending = enable_interpolation and 0 < getattr(modules.globals, "interpolation_weight", 0.2) < 1
+    if sharpness_value <= 0.0 and not blending:
         PREVIOUS_FRAME_RESULT = None
         return current_frame
 

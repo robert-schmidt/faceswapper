@@ -47,10 +47,18 @@ video_quality: int | None = None # Typically a CRF value or bitrate
 live_mirror: bool = False
 live_resizable: bool = True
 camera_input_combobox: Any | None = None # Placeholder for UI element if needed
+camera_name: str = ""            # The camera last picked in the window, picked again at the next start
+show_more: bool = False          # The window's "More options" panel is open
 webcam_preview_running: bool = False
 show_fps: bool = False
-live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
+# Smooth mode: run the swap model off the live loop (see AsyncLiveSwapper).
+# "auto" does it only where the swap model is too slow to keep up (face_swapper.live_needs_smooth).
+live_async_swap: bool | str = "auto"  # True, False or "auto"
 virtual_camera: bool = False     # Also send live frames to a system virtual camera (pyvirtualcam)
+
+# Choices the app made for this machine from a speed it measured, kept so the
+# picture does not change from one start to the next (face_swapper._kept).
+tuned: Dict[str, Any] = {}
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)
@@ -96,9 +104,10 @@ det_size: int = DEFAULT_DET_SIZE
 # Webcam capture resolution requested via cv2.CAP_PROP_FRAME_WIDTH/HEIGHT.
 # Camera may negotiate to its nearest supported size — actual size is
 # printed in console as "[VideoCapturer] WxH @ FPS".
-# Default 640x480: native on virtually every webcam, fastest reliable mode
-# on USB 2.0. Higher 16:9 tiers (540/720/1080) selectable in UI.
-capture_resolution: tuple = (640, 480)
+# Default 1280x720: what video calls show and what the README set by hand
+# before; the camera is asked for MJPG, so USB 2.0 carries it. The window
+# offers 640x480 for a machine where that stutters.
+capture_resolution: tuple = (1280, 720)
 
 # --- END OF FILE globals.py ---
 

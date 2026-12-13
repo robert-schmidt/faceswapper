@@ -43,7 +43,8 @@ class BoostTest(unittest.TestCase):
         swapper = SimpleNamespace(input_size=(128, 128), session=None, dlc_pass_ms=pass_ms)
         face_swapper.LIVE_THREAD.on = live
         self.addCleanup(vars(face_swapper.LIVE_THREAD).clear)
-        with patch.object(face_swapper, "SWAP_BOOST", setting):
+        # tuned: each call a machine that has not chosen yet (see KeptChoiceTest).
+        with patch.object(face_swapper, "SWAP_BOOST", setting), patch.object(modules.globals, "tuned", {}):
             return face_swapper._boost(swapper, _kps(scale))
 
     def test_when_the_face_is_drawn_at_256(self):
@@ -56,13 +57,99 @@ class BoostTest(unittest.TestCase):
         self.assertEqual(self.boost(2.0, pass_ms=750.0, setting="1"), 2)
         self.assertEqual(face_swapper._boost(face_swapper._Swapper256("hyperswap_1a_256", None), _kps(2.0)), 1)
 
+    def test_live_keeps_its_choice_from_start_to_start(self):
+        # Timed again at every start, a card near the 4 ms line drew 128 px on
+        # one start and 256 px on the next with no setting changed.
+        fast = SimpleNamespace(input_size=(128, 128), session=None, dlc_pass_ms=3.9)
+        slow = SimpleNamespace(input_size=(128, 128), session=None, dlc_pass_ms=4.3)  # the same card, timed again
+        face_swapper.LIVE_THREAD.on = True
+        self.addCleanup(vars(face_swapper.LIVE_THREAD).clear)
+        with patch.object(face_swapper, "SWAP_BOOST", ""), patch.object(modules.globals, "tuned", {}), \
+             patch.object(modules.globals, "execution_providers", ["CUDAExecutionProvider"]):
+            self.assertEqual(face_swapper._boost(fast, _kps(2.0)), 2)
+            self.assertEqual(face_swapper._boost(slow, _kps(2.0)), 2)  # kept
+            self.assertEqual(modules.globals.tuned, {"live_256@CUDAExecutionProvider": True})
+            # Other hardware runs it (the stand-ins have no session: what was asked for): chosen for that.
+            modules.globals.execution_providers = ["CPUExecutionProvider"]
+            self.assertEqual(face_swapper._boost(slow, _kps(2.0)), 1)
+            self.assertEqual(modules.globals.tuned, {"live_256@CUDAExecutionProvider": True,
+                                                     "live_256@CPUExecutionProvider": False})
+
+    def test_a_choice_belongs_to_the_hardware_that_really_runs_the_model(self):
+        # CUDA asked for but not started: the model runs on the processor. What
+        # is chosen then must not be what the card gets once its driver is fixed.
+        on = lambda where: SimpleNamespace(get_providers=lambda: [where])  # noqa: E731
+        with patch.object(modules.globals, "tuned", {}), \
+             patch.object(modules.globals, "execution_providers", ["CUDAExecutionProvider"]):
+            self.assertFalse(face_swapper._kept("live_256", on("CPUExecutionProvider"), lambda: False))
+            self.assertTrue(face_swapper._kept("live_256", on("CUDAExecutionProvider"), lambda: True))
+            self.assertFalse(face_swapper._kept("live_256", on("CPUExecutionProvider"), lambda: True))  # kept
+            # A hand-edited value that is not yes or no is decided again.
+            modules.globals.tuned["live_256@CUDAExecutionProvider"] = "fast"
+            self.assertFalse(face_swapper._kept("live_256", on("CUDAExecutionProvider"), lambda: False))
+
+    def test_live_s_choices_are_made_before_the_window_saves_them(self):
+        # Left to Live's first close face, the 256-px choice came after the only
+        # save and was made afresh, perhaps differently, at every start.
+        model = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"]),
+                                dlc_pass_ms=3.0, input_size=(128, 128))
+        with patch.object(modules.globals, "tuned", {}), patch.object(face_swapper, "FACE_SWAPPER", model):
+            face_swapper.keep_live_choices()
+            self.assertEqual(modules.globals.tuned, {"smooth:inswapper_128@CUDAExecutionProvider": False,
+                                                     "live_256@CUDAExecutionProvider": True})
+
+    def test_a_model_timed_while_live_runs_decides_for_this_run_only(self):
+        # Picked under Face model with the webcam on, it is timed while Live keeps
+        # the same hardware busy. Kept, a slow reading left Smooth mode on for good.
+        model = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"]),
+                                dlc_pass_ms=60.0, dlc_timed_busy=True, name="hyperswap_1a_256")
+        with patch.object(modules.globals, "tuned", {}), patch.object(face_swapper, "FACE_SWAPPER", model):
+            self.assertTrue(face_swapper.live_needs_smooth())
+            self.assertEqual(modules.globals.tuned, {})
+
+    def test_a_swap_that_keeps_failing_is_said_again(self):
+        # Said once per run, the message was gone as soon as another one
+        # ("choose the camera ...") took the line, with the real face on screen.
+        said = []
+        again = face_swapper.SWAP_FAILURE_REPEAT_S + 1
+        with patch.object(face_swapper, "update_status", lambda text, *_: said.append(text)), \
+             patch.object(face_swapper, "_SWAP_FAILURE", (None, 0.0)), patch("builtins.print"):
+            for error in (RuntimeError("x"), RuntimeError("x"), RuntimeError("y")):
+                face_swapper._say_swap_failed(error)
+            self.assertEqual(len(said), 2)  # not on every frame
+            face_swapper._SWAP_FAILURE = (face_swapper._SWAP_FAILURE[0], face_swapper._SWAP_FAILURE[1] - again)
+            face_swapper._say_swap_failed(RuntimeError("y"))
+            self.assertEqual(len(said), 3)
+
+    def test_smooth_mode_on_automatic_is_decided_from_the_model_s_speed(self):
+        # From the pass time measured at load, once per model and hardware: frame
+        # times in Live would switch it on in a busy moment, and it would stay on.
+        def needs(pass_ms, where="CoreMLExecutionProvider", **more):
+            model = SimpleNamespace(session=SimpleNamespace(get_providers=lambda: [where]), **more)
+            if pass_ms is not None:
+                model.dlc_pass_ms = pass_ms
+            with patch.object(face_swapper, "FACE_SWAPPER", model):
+                return face_swapper.live_needs_smooth()
+
+        with patch.object(modules.globals, "tuned", {}):
+            self.assertFalse(needs(31.0))                              # an M2 Max: every frame its own swap
+            self.assertFalse(needs(60.0))                              # kept, though timed slower this start
+            self.assertTrue(needs(190.0, name="alphaface_256"))        # another model: its own answer
+            self.assertTrue(needs(None, "CPUExecutionProvider"))       # a processor is not timed: slow
+            self.assertFalse(needs(None, "CUDAExecutionProvider"))     # not timed: nothing says it is slow...
+            self.assertNotIn("smooth:inswapper_128@CUDAExecutionProvider", modules.globals.tuned)  # ...nor kept
+            self.assertTrue(needs(60.0, "CUDAExecutionProvider"))
+        with patch.object(modules.globals, "tuned", {}), patch.object(face_swapper, "FACE_SWAPPER", None):
+            self.assertFalse(face_swapper.live_needs_smooth())         # no model loaded yet
+
     def test_live_on_another_thread_leaves_renders_alone(self):
         swapper = SimpleNamespace(input_size=(128, 128), session=None, dlc_pass_ms=30.0)
         in_live = []
 
         def live():
             face_swapper.LIVE_THREAD.on = True
-            in_live.append(face_swapper._boost(swapper, _kps(2.0)))
+            with patch.object(modules.globals, "tuned", {}):
+                in_live.append(face_swapper._boost(swapper, _kps(2.0)))
 
         with patch.object(face_swapper, "SWAP_BOOST", ""):
             thread = threading.Thread(target=live)

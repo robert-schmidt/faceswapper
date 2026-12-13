@@ -4,12 +4,14 @@
 
 Real-time face swap for your webcam.
 
-This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds five things:
+This is a modified copy of **[hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)**. The app itself is their work; please star and support the original. This copy adds seven things:
 
+- **Three steps, nothing to choose.** Choose a face photo, pick your camera, click **Start webcam**. Every other option is behind **More options**, already on its recommended setting, with a line under it saying what it does.
+- **The swap stays on the face.** The original looks for the face every few frames and paints the swap where the face was in between, so on a moving head it trailed behind (on a slow computer by up to a second). Here the face is looked for by the camera's clock, and carried forward along its movement in between. Where the swap model is slow, the picture no longer waits for it (**Smooth mode**, automatic). Measured on an M2 Max with a head moving across the picture (eyes 140 pixels apart): the swap was off by 9 pixels on average and 36 at worst before, 3 and 7 now. With the swap model made six times slower to stand in for a slow graphics card: 36 and 122 before, 2 and 8 now, at 30 pictures a second instead of 5. With the face search slowed as well, as on a computer without a graphics card: 50 and 167 before, 2 and 4 now, at 7 pictures a second instead of 4. These slow cases are a fast computer slowed down; a real slow computer has not been measured yet.
 - **Occlusion mask.** When a hand, cup, phone or microphone passes in front of your face, it stays in front. In the original, the swapped face gets painted over it.
 - **Virtual camera.** One switch makes the swapped video show up as a webcam called "OBS Virtual Camera" in Zoom, Meet, Teams, Discord and so on.
-- **Adapts to your computer.** At start it times the mask model on your hardware and adds a second model only if your graphics card is fast enough. It also prints which hardware really runs the swap, so a graphics card that silently is not being used gets noticed.
-- **More from the original model.** It keeps the original swap model, inswapper_128, which testers preferred to newer ones, and gets more out of it. Where the hardware is fast enough (a graphics card or Apple Silicon, not a plain processor), close faces in photos and videos are drawn at 256 pixels instead of 128; Live does that too where one model pass takes under 4 ms, which needs a fast graphics card. With the occlusion mask on, the whole face is swapped up to its edge, including jaw and cheeks. The swapped face takes the colour of the light in your video. In local tests the swapped face looked more like the source person on every head angle (ArcFace similarity 0.67 to 0.74 on faces turned 25 degrees or more).
+- **Adapts to your computer.** The first time, it times the mask model on your hardware and adds a second model only if your graphics card is fast enough; it keeps to that choice afterwards. It also prints which hardware really runs the swap, so a graphics card that silently is not being used gets noticed.
+- **More from the original model.** It keeps the original swap model, inswapper_128, which testers preferred to newer ones, and gets more out of it. Where the hardware is fast enough (a graphics card or Apple Silicon, not a plain processor), close faces in photos and videos are drawn at 256 pixels instead of 128; live video does that too where one model pass takes under 4 ms, which needs a fast graphics card. With the occlusion mask on, the whole face is swapped up to its edge, including jaw and cheeks. The swapped face takes the colour of the light in your video. In local tests the swapped face looked more like the source person on every head angle (ArcFace similarity 0.67 to 0.74 on faces turned 25 degrees or more).
 - **Several photos of the person.** Pick a front photo and one or two turned to the side: the app averages them into one face, which looked more like the person than any single photo (0.60 to 0.74 against other pictures of them).
 
 > **Use it responsibly.** Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone. You are responsible for what you do with it.
@@ -87,12 +89,49 @@ The models load before the window opens, which takes up to a minute; the first s
 
 ## 3. Use it as your webcam
 
-1. Click **Select a face** and pick a clear, front-facing photo. For a closer likeness, select two or three photos of the same person at once (front, turned left, turned right; hold Cmd or Ctrl to pick several): their faces are averaged.
-2. Turn on **Virtual camera**. Leave **Occlusion Mask** on.
-3. Choose your camera, set Resolution to **1280 x 720**, click **Live**. If macOS asks for camera access, allow it and click Live again.
+1. Click **1. Choose face photo** and pick a clear, front-facing photo. For a closer likeness, select two or three photos of the same person at once (front, turned left, turned right; hold Cmd or Ctrl to pick several): their faces are averaged.
+2. Pick your camera under **2. Camera**, and switch on **Show it in Zoom, Meet, Teams**.
+3. Click **3. Start webcam**. If macOS asks for camera access, allow it and click again.
 4. In Zoom, Meet, Teams or Discord, pick the camera named **OBS Virtual Camera**.
 
-Keep the "Live Preview" window open while you use it (minimised is fine).
+Keep the "Live Preview" window open while you use it (minimised is fine). The photo, the camera and the switch are remembered, so next time it is one click on **3. Start webcam**.
+
+### What should I select under More options?
+
+Nothing. Every option there is already on the setting that works best for most people, and the app picks the rest for your computer the first time the webcam starts and keeps to it, so the picture does not change from one start to the next. If you changed something and want it back, click **Back to recommended settings**. Options you set in an older version are kept; the button then reads **More options (some are changed from the recommended settings)**, and the same click puts them back.
+
+| Option | Leave it on | What it does |
+| --- | --- | --- |
+| Keep hands and objects in front of the face | on | A hand, cup or microphone in front of your face stays visible. |
+| Swap everyone in the picture | off | On: every face the camera sees gets the new face. |
+| A different face for each person | off | You choose a face photo for each person. Slower. |
+| Mirror the picture | off | Flips the picture left to right. |
+| Show speed | off | Shows pictures per second on the preview. Handy when you report a problem. |
+| Softer face edge (slower) | off | Blends the edge of the new face into the skin. |
+| Smooth mode | Automatic | For a slow computer: the picture keeps the camera's pace while mouth and eyes follow a moment behind. Automatic turns it on only where the swap model is too slow to redraw the face for every picture (one pass over 45 ms, which is under about 15 pictures a second). |
+| Picture size | 1280 x 720 | What is asked from the camera. Pick 640 x 480 if the video stutters. |
+| Face model | Auto | Auto is inswapper_128, the original. The others draw the face differently. |
+| Extra face detail | None | Redraws the face with more detail; much slower in live video. |
+| Face search size | 640 x 640 | Smaller is a little faster but loses faces further from the camera. |
+| Swap strength, Extra sharpening, Show my real mouth | as they are | Fine tuning; these three go back to their start values every time the app starts. |
+
+The rest of that panel swaps a face in a photo or video file instead of the webcam.
+
+## 4. Update it
+
+In the `faceswapper` folder:
+
+```
+git pull
+```
+
+then start it as usual. Your settings, face photo and camera are kept (they are in `switch_states.json` in that folder). Only if it then stops with `No module named ...`, repeat the `pip install -r requirements.txt` line from Install. The window's title shows the version you are running, for example `faceswapper 2026.12 (2026-12-12 1a2b3c4)`.
+
+An update does not change how the swapped face is drawn (the model, the mask, the colour) unless **What changed** below says so.
+
+### What changed
+
+- **2026.12**: the window is three steps, with everything else under **More options**. The face is drawn the same; it now stays on a moving head, and a slow computer shows a smooth picture (Smooth mode, Automatic) instead of a few pictures a second. What the app picks for your computer by its speed (a second mask model, 256-pixel drawing in live video) is picked once and kept, where it used to be measured again at every start and could come out differently. For a new install the picture size starts at 1280 x 720. **Fix Blueish Cam** is gone (it did nothing in live video); **Destroy** is gone (close the window). Some names are plainer: **Live** is **Start webcam**, **Virtual camera** is **Show it in Zoom, Meet, Teams**, **Occlusion Mask** is **Keep hands and objects in front of the face**, **Async swap** is **Smooth mode**, **Swap model** is **Face model**, **Face Enhancer** is **Extra face detail**, **Resolution** is **Picture size**, **Det size** is **Face search size**, **Transparency** is **Swap strength**. The mouse wheel no longer changes a menu or slider it happens to pass over.
 
 ## How fast is it?
 
@@ -100,30 +139,30 @@ Keep the "Live Preview" window open while you use it (minimised is fine).
 | --- | --- |
 | MacBook Pro, M2 Max (measured) | about 20 frames per second at 1280 x 720 |
 | Windows or Linux PC, NVIDIA card | not measured yet, see below |
-| PC without a graphics card (cloud test machines, measured) | about 1 frame per second: fine for photos and video files, not for live |
+| PC without a graphics card (cloud test machines, measured before Smooth mode) | about 1 frame per second: fine for photos and video files. Live now uses Smooth mode there by itself, which has not been measured on such a machine yet |
 
-When Live starts, the status line shows which swap model runs on which hardware and how the mask does, for example `Face swap model: inswapper_128 on CoreMLExecutionProvider (31 ms per pass). | Occlusion mask: xseg_2 (6.2 ms per pass)`. Please include that line when you report a problem. If one pass takes under 4 ms, the app adds a second model (`xseg_2 + xseg_3`) for cleaner edges.
+Under the three steps the window shows which swap model runs on which hardware and how the mask does, for example `This computer: Face swap model: inswapper_128 on CoreMLExecutionProvider (31 ms per pass). | Occlusion mask: xseg_2 (6.2 ms per pass)`. Please include that line and the window's title when you report a problem. If one mask pass takes under 4 ms the first time, the app adds a second model (`xseg_2 + xseg_3`) for cleaner edges, and keeps to that choice.
 
-**What has been tested:** everything above on a Mac (M2 Max) with a real camera. On every change, automated tests and a real face swap also run on Windows, Linux and macOS machines without a graphics card. **It has not been run on a real NVIDIA card yet**, so if something is off there, please open an issue.
+**What has been tested:** everything above on a Mac (M2 Max) with a real camera. How closely the swap follows a moving face is measured with `tests/live_replay.py`, which plays a video through the live loop at camera pace (`--slow-ms` and `--slow-look-ms` slow the swap model and the face search down to stand in for a slower computer). On every change, automated tests and a real face swap also run on Windows, Linux and macOS machines without a graphics card. **It has not been run on a real NVIDIA card yet**, so if something is off there, please open an issue.
 
 ## If something goes wrong
 
 - **Windows: `pip install` stops at insightface with "Microsoft Visual C++ 14.0 or greater is required"**: the Build Tools did not finish installing. Run the last `winget` line again, open a new PowerShell window, and repeat the `pip install` line. If it still stops there: open **Visual Studio Installer** from the Start menu, click **Modify** next to Build Tools 2022, tick **Desktop development with C++**, click **Modify**, wait for it to finish, then repeat the `pip install` line in a new PowerShell window.
 - **Windows: "ffmpeg is not installed" or "git is not recognized"**: open a new PowerShell window; the one used for `winget` does not see the new programs.
-- **"Virtual camera unavailable"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Virtual camera** off and on.
+- **"'Show it in Zoom, Meet, Teams' is not working (no virtual camera)"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Show it in Zoom, Meet, Teams** off and on.
 - **The face is not swapped while my hand covers it completely**: expected. Whatever part of the face is visible stays swapped, and the rest comes back as soon as it is visible.
 - **Hair hanging over my face gets a face painted on it**: start with a different mask model. Mac: `DLC_OCCLUDER=xseg_1,xseg_2 python run.py --execution-provider coreml`. Windows: run `$env:DLC_OCCLUDER="xseg_1,xseg_2"` first.
-- **Too slow**: first check which hardware is in use. The first line in the terminal window names it after `accelerator:`; `CPU (no NVIDIA driver found ...)` means the NVIDIA driver is missing, so install it (step 3 under Install). When Live starts, the status line names it too (`on CUDAExecutionProvider` on an NVIDIA card, `on CoreMLExecutionProvider` on a Mac), and before the window opens the terminal prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, turn off **Occlusion Mask** or the **Face Enhancer**, or turn on **Async swap**.
-- **The face looks soft or grainy close to the camera**: `inswapper_128` (the default, the model the original app used) draws the face at 128 pixels. For photos and videos the app draws a face at 256 pixels instead once its square (the face plus a margin) spans more than about 150 pixels of the picture, where one pass of the model takes under 100 ms (the status line shows the time when Live starts). It runs the model 4 times on interleaved pixels: each close face takes about 3.5 times as long to swap, and our test video took about twice as long on an M2 Max. In Live it does that only where one pass takes under 4 ms (a fast graphics card; on an M2 Max it takes about 30 ms), and not for a single face with **Async swap** on; elsewhere the 128-pixel face is stretched and sharpened a little (`DLC_SWAP_SHARPEN=1` for more, `0` for none). `DLC_SWAP_BOOST=0` turns the 256-pixel drawing off; `DLC_SWAP_BOOST=1` uses it however slow the hardware is, Live included (except a single face with Async swap on). For sharper eyes in Live, pick **GPEN-256** under **Face Enhancer** (about 80 ms more per frame on the M2 Max).
+- **Too slow**: first check which hardware is in use. The first line in the terminal window names it after `accelerator:`; `CPU (no NVIDIA driver found ...)` means the NVIDIA driver is missing, so install it (step 3 under Install). The `This computer:` line in the window names it too (`on CUDAExecutionProvider` on an NVIDIA card, `on CoreMLExecutionProvider` on a Mac; it says so when no graphics card is in use), and before the window opens the terminal prints `Face swapper model loaded successfully (CoreMLExecutionProvider)` on a Mac or `(CUDAExecutionProvider)` on an NVIDIA card when the graphics hardware runs the swap. If it prints `... did not start, so the face swap runs on the CPU`, the graphics hardware is not being used: on a PC with an NVIDIA card, redo the NVIDIA step under Install. If the hardware is right and it is still slow, open **More options**: set **Picture size** to 640 x 480, set **Extra face detail** to None, or switch off **Keep hands and objects in front of the face**. **Smooth mode** is on by itself where the swap model is that slow (one pass over 45 ms), and the `This computer:` line says so.
+- **The face looks soft or grainy close to the camera**: `inswapper_128` (the default, the model the original app used) draws the face at 128 pixels. For photos and videos the app draws a face at 256 pixels instead once its square (the face plus a margin) spans more than about 150 pixels of the picture, where one pass of the model takes under 100 ms (the `This computer:` line shows the time). It runs the model 4 times on interleaved pixels: each close face takes about 3.5 times as long to swap, and our test video took about twice as long on an M2 Max. In live video it does that only where one pass takes under 4 ms (a fast graphics card; on an M2 Max it takes about 30 ms), decided the first time and then kept, so the picture does not change from one start to the next (**Back to recommended settings** measures again). It is not done for a single face with **Smooth mode** on; elsewhere the 128-pixel face is stretched and sharpened a little (`DLC_SWAP_SHARPEN=1` for more, `0` for none). `DLC_SWAP_BOOST=0` turns the 256-pixel drawing off; `DLC_SWAP_BOOST=1` uses it however slow the hardware is, live video included (except a single face with Smooth mode on). For sharper eyes in live video, pick **GPEN-256** under **Extra face detail** (about 80 ms more per frame on the M2 Max).
 - **The swapped face has a different colour from the rest of the picture, or I want the source person's skin tone**: the app shifts the swapped face to the colour of the face it covers, because the model tints it with the light of the source photo. `DLC_COLOR_MATCH=0` turns that off.
-- **I want to try the newer swap models**: pick one under **Swap model**. It switches while Live runs (the preview pauses a few seconds while the model loads) and is remembered; a model you have not used before is downloaded first (400 to 560 MB). `hyperswap_1a_256` and `hyperswap_1b_256` draw the face at 256 pixels and look different from the original. AlphaFace gave the most natural close-ups in our tests but is about 6 times slower (197 ms per face on the M2 Max), so it suits fast graphics cards. **Auto** is `inswapper_128`.
+- **I want to try the newer swap models**: pick one under **Face model** (in **More options**). It switches while the webcam runs (the preview pauses a few seconds while the model loads) and is remembered; a model you have not used before is downloaded first (400 to 560 MB). `hyperswap_1a_256` and `hyperswap_1b_256` draw the face at 256 pixels and look different from the original. AlphaFace gave the most natural close-ups in our tests but is about 6 times slower (197 ms per face on the M2 Max), so it suits fast graphics cards. **Auto** is `inswapper_128`.
 
 ## What is different from the original
 
-- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models; the downloaded files are checked against known fingerprints before use) and the choice of models by measured speed; on a Mac and on a plain processor the mask is computed while the swap model runs; inswapper_128 drawn at 256 pixels where the hardware is fast enough, pasted up to the face's edge and colour-matched; the 256-pixel swap models (HyperSwap, AlphaFace) under **Swap model**; when the swap model loads, the app says which hardware really runs it.
+- `modules/processors/frame/face_swapper.py`: the occlusion mask (XSeg models; the downloaded files are checked against known fingerprints before use) and the choice of models by measured speed; on a Mac and on a plain processor the mask is computed while the swap model runs; inswapper_128 drawn at 256 pixels where the hardware is fast enough, pasted up to the face's edge and colour-matched; the 256-pixel swap models (HyperSwap, AlphaFace) under **Face model**; when the swap model loads, the app says which hardware really runs it.
 - `modules/face_analyser.py`: several source photos of one person averaged into one face.
 - `modules/processors/frame/face_enhancer.py` and `_onnx_enhancer.py`: the face enhancers respect the mask too.
-- `modules/ui.py`: the **Occlusion Mask** and **Virtual camera** switches; several source photos in **Select a face**; the swap is held for up to 2 seconds while a hand hides the face from the detector.
+- `modules/ui.py`: the three-step window with **More options** and **Back to recommended settings**; the occlusion mask and virtual camera switches; several source photos; settings, photo and camera remembered; in live video the face is looked for by the camera's clock and carried forward in between, Smooth mode comes on by itself on a slow computer, and the swap is held for up to 2 seconds while a hand hides the face from the detector.
 - `modules/onnx_optimize.py`: a model rewrite that makes the mask about four times faster on Apple Silicon.
 - `tests/`: tests for all of the above.
 
@@ -143,4 +182,4 @@ If you find any of my work useful, consider donating:
 - The app: [hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam) and its contributors. Same license here: AGPL-3.0, see `LICENSE`.
 - Occlusion models: XSeg from [DeepFaceLab](https://github.com/iperov/DeepFaceLab), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). They are downloaded on first start, not stored in this repository.
 - Face models: [insightface](https://github.com/deepinsight/insightface), for non-commercial research use only.
-- Swap models HyperSwap (FaceFusion Labs, ResearchRAIL licence: research use) and AlphaFace ([paper](https://arxiv.org/abs/2601.16429), marked non-commercial), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). They are downloaded only when you pick them under **Swap model**; none is stored in this repository.
+- Swap models HyperSwap (FaceFusion Labs, ResearchRAIL licence: research use) and AlphaFace ([paper](https://arxiv.org/abs/2601.16429), marked non-commercial), in the ONNX versions published by [FaceFusion](https://github.com/facefusion/facefusion-assets). They are downloaded only when you pick them under **Face model**; none is stored in this repository.

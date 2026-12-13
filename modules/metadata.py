@@ -1,3 +1,3 @@
-name = 'Deep-Live-Cam'
-version = '2.1.5'
-edition = 'GitHub Edition'
+name = 'faceswapper'
+version = '2026.12'
+edition = 'based on Deep-Live-Cam 2.1.5'

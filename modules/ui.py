@@ -10,9 +10,11 @@ Public API kept stable for the rest of the codebase:
 
 from __future__ import annotations
 
+import copy
 import os
 import platform
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -41,6 +43,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -204,12 +207,21 @@ QLabel#statusLabel {
     font-size: 10pt;
     font-style: italic;
 }
+QLabel#help {
+    color: #9a9a9a;
+    font-size: 9pt;
+}
+QPushButton#primary {
+    font-size: 13pt;
+    padding: 12px 16px;
+}
 QLabel#linkLabel {
     color: #6ea8ff;
     text-decoration: underline;
 }
 
 QScrollArea { border: none; background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
 
 QFrame#card {
     background-color: #262626;
@@ -240,6 +252,17 @@ ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
 # ponytail: fixed hold at a stale position; a face tracker if heads move a lot
 # while covered.
 OCCLUDED_FACE_HOLD_S = 2.0
+# Live looks for the face again once its last look is this old, counted in
+# camera time, and on every frame while it is ahead of the camera (then the
+# look costs nothing). In between, the face is carried on at the speed it was
+# last seen moving (_carried_on), so the swap is not drawn where the face was.
+# Counting frames instead (every 2nd at 30 fps, every 5th at 60) drew it up to
+# a second behind a moving head on a machine doing 5 frames a second.
+DETECT_EVERY_S = 0.05
+# A face is carried on only from two looks at most this far apart, and at most
+# this far ahead: beyond that a head has had time to do something else.
+CARRY_MAX_GAP_S = 0.25
+CARRY_MAX_LEAD_S = 0.12
 # One failed camera read (a USB hiccup) does not end Live; this long without
 # a picture does, with a message instead of the window just closing.
 CAMERA_SILENCE_S = 2.0
@@ -333,80 +356,111 @@ def render_video_preview(
 # ─── persistence ─────────────────────────────────────────────────────────
 
 
+# In the working folder, which is the app's own: the README and run-cuda.bat start it there.
+SETTINGS_FILE = "switch_states.json"
+# 2: Smooth mode has an Automatic. A file from before it holds False for "never
+# touched", which is read as Automatic.
+SETTINGS_VERSION = 2
+_SWITCHES = ("keep_fps", "keep_audio", "keep_frames", "many_faces", "map_faces", "poisson_blend",
+             "nsfw_filter", "live_mirror", "show_fps", "occlusion_mask", "virtual_camera", "show_more")
+_SMOOTH_CHOICES = ("auto", True, False)  # globals.live_async_swap, in the menu's order
+# A set-up, not options: "Back to recommended settings" leaves these alone.
+_SET_UP = ("virtual_camera", "show_more", "camera_name")
+# What "Back to recommended settings" puts back: the values this app ships with.
+_DEFAULTS = {
+    key: copy.deepcopy(getattr(modules.globals, key))
+    for key in (*_SWITCHES, "live_async_swap", "fp_ui", "capture_resolution", "det_size",
+                "swap_model", "tuned", "camera_name")
+}
+
+
 def save_switch_states():
-    state = {
-        "keep_fps": modules.globals.keep_fps,
-        "keep_audio": modules.globals.keep_audio,
-        "keep_frames": modules.globals.keep_frames,
-        "many_faces": modules.globals.many_faces,
-        "map_faces": modules.globals.map_faces,
-        "poisson_blend": modules.globals.poisson_blend,
-        "color_correction": modules.globals.color_correction,
-        "nsfw_filter": modules.globals.nsfw_filter,
-        "live_mirror": modules.globals.live_mirror,
-        "live_resizable": modules.globals.live_resizable,
-        "fp_ui": modules.globals.fp_ui,
-        "show_fps": modules.globals.show_fps,
-        "live_async_swap": modules.globals.live_async_swap,
-        "occlusion_mask": modules.globals.occlusion_mask,
-        "virtual_camera": modules.globals.virtual_camera,
-        "mouth_mask": modules.globals.mouth_mask,
-        "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
-        "mouth_mask_size": modules.globals.mouth_mask_size,
-        "capture_resolution": list(modules.globals.capture_resolution),
-        "det_size": modules.globals.det_size,
-        "swap_model": modules.globals.swap_model,
-    }
+    g = modules.globals
+    photos = g.source_paths if g.source_paths and g.source_paths[0] == g.source_path else [g.source_path]
+    state = {key: getattr(g, key) for key in _SWITCHES}
+    state.update(
+        settings=SETTINGS_VERSION,
+        live_async_swap=g.live_async_swap,
+        fp_ui=g.fp_ui,
+        capture_resolution=list(g.capture_resolution),
+        det_size=g.det_size,
+        swap_model=g.swap_model,
+        camera_name=g.camera_name,
+        source_paths=[p for p in photos if p],  # so the next start needs only the webcam button
+        tuned=dict(g.tuned),  # a copy: Live's thread adds to it
+    )
     try:
-        with open("switch_states.json", "w") as f:
-            json.dump(state, f)
-    except OSError:
+        text = json.dumps(state)  # before the file is touched: a failure must not empty it
+        with open(SETTINGS_FILE + ".tmp", "w") as f:
+            f.write(text)
+        os.replace(SETTINGS_FILE + ".tmp", SETTINGS_FILE)
+    except (OSError, TypeError, ValueError):
         pass
 
 
 def load_switch_states():
+    """Saved settings over the defaults. A value that is missing, or not one
+    the window could have saved, leaves the default in place: a hand-edited or
+    damaged file must not push a bad value into cv2 or insightface."""
+    g = modules.globals
+    # The window's own default, not argparse's False for a flag that was not given:
+    # a new install then equals "Back to recommended settings". A saved value wins below.
+    g.keep_fps = g.keep_fps or _DEFAULTS["keep_fps"]
     try:
-        with open("switch_states.json", "r") as f:
+        with open(SETTINGS_FILE, "r") as f:
             state = json.load(f)
-        modules.globals.keep_fps = state.get("keep_fps", True)
-        modules.globals.keep_audio = state.get("keep_audio", True)
-        modules.globals.keep_frames = state.get("keep_frames", False)
-        modules.globals.many_faces = state.get("many_faces", False)
-        modules.globals.map_faces = state.get("map_faces", False)
-        modules.globals.poisson_blend = state.get("poisson_blend", False)
-        modules.globals.color_correction = state.get("color_correction", False)
-        modules.globals.nsfw_filter = state.get("nsfw_filter", False)
-        modules.globals.live_mirror = state.get("live_mirror", False)
-        modules.globals.live_resizable = state.get("live_resizable", False)
-        modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
-        modules.globals.show_fps = state.get("show_fps", False)
-        modules.globals.live_async_swap = state.get("live_async_swap", False)
-        modules.globals.occlusion_mask = state.get("occlusion_mask", True)
-        modules.globals.virtual_camera = state.get("virtual_camera", False)
-        # Mouth mask always starts disabled (slider at 0) on launch,
-        # regardless of the persisted value — enable it explicitly each session.
-        modules.globals.mouth_mask_size = 0.0
-        modules.globals.mouth_mask = False
-        modules.globals.show_mouth_mask_box = False
-        # Validate persisted camera settings before trusting them — a hand-
-        # edited/corrupt file shouldn't push a bad size into cv2/insightface.
-        res = state.get("capture_resolution")
-        if isinstance(res, (list, tuple)) and len(res) == 2:
-            try:
-                w, h = int(res[0]), int(res[1])
-                if w > 0 and h > 0:
-                    modules.globals.capture_resolution = (w, h)
-            except (TypeError, ValueError):
-                pass
-        if state.get("det_size") in (160, 320, 640):
-            modules.globals.det_size = int(state["det_size"])
-        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
-        if state.get("swap_model") in SWAP_MODEL_CHOICES:
-            modules.globals.swap_model = state["swap_model"]
-    except FileNotFoundError:
-        pass
-    except (OSError, json.JSONDecodeError):
-        pass
+    except (OSError, ValueError):
+        return
+    if not isinstance(state, dict):
+        return
+    for key in _SWITCHES:
+        if isinstance(state.get(key), bool):
+            setattr(g, key, state[key])
+    version = state.get("settings")
+    smooth = state.get("live_async_swap")
+    if smooth is False and not (isinstance(version, int) and version >= 2):
+        smooth = "auto"
+    if isinstance(smooth, (bool, str)) and smooth in _SMOOTH_CHOICES:
+        g.live_async_swap = smooth
+    if isinstance(state.get("fp_ui"), dict):
+        g.fp_ui = {key: bool(state["fp_ui"].get(key, on)) for key, on in g.fp_ui.items()}
+    # Mouth mask always starts disabled (slider at 0) on launch,
+    # regardless of what was saved — enable it explicitly each session.
+    g.mouth_mask_size = 0.0
+    g.mouth_mask = False
+    g.show_mouth_mask_box = False
+    res = state.get("capture_resolution")
+    if isinstance(res, (list, tuple)) and len(res) == 2:
+        try:
+            w, h = int(res[0]), int(res[1])
+            if w > 0 and h > 0:
+                g.capture_resolution = (w, h)
+        except (TypeError, ValueError):
+            pass
+    if state.get("det_size") in (160, 320, 640):
+        g.det_size = int(state["det_size"])
+    from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
+    if state.get("swap_model") in SWAP_MODEL_CHOICES:
+        g.swap_model = state["swap_model"]
+    if isinstance(state.get("tuned"), dict):
+        # Over the file: what this run has decided already (preload_models runs
+        # between core's load and the window's).
+        g.tuned = {**{key: on for key, on in state["tuned"].items() if isinstance(on, bool)}, **g.tuned}
+    if isinstance(state.get("camera_name"), str):
+        g.camera_name = state["camera_name"]
+    photos = state.get("source_paths")
+    if g.source_path is None and isinstance(photos, list):  # a photo given on the command line wins
+        photos = [p for p in photos if isinstance(p, str) and is_image(p)]
+        if photos:
+            g.source_path, g.source_paths = photos[0], photos
+
+
+def _options_changed() -> bool:
+    """Whether an option under More options differs from the recommended one."""
+    g = modules.globals
+    return (any(g.fp_ui.values()) or g.opacity != 1.0 or g.sharpness != 0.0
+            or any(getattr(g, key) != value for key, value in _DEFAULTS.items()
+                   if key not in (*_SET_UP, "tuned", "fp_ui")))
 
 
 # ─── thread-safe status bridge ───────────────────────────────────────────
@@ -549,28 +603,119 @@ def _make_image_drop(text: str, size: Tuple[int, int]) -> QLabel:
     return label
 
 
+def _thumbnail(path: Optional[str]) -> Optional[QPixmap]:
+    """The small picture of a photo or video; None when it cannot be read (a
+    remembered or chosen file may be cut off, or not a picture at all)."""
+    try:
+        if path and is_image(path):
+            return render_image_preview(path, (200, 200))
+        if path and is_video(path):
+            return render_video_preview(path, (200, 200))
+    except Exception:
+        pass
+    return None
+
+
+class _WheelNeedsClick:
+    """The menus and sliders sit in a page that scrolls: the mouse wheel
+    scrolls the page, and changes a setting only once its control was clicked.
+    (Without this one notch over 'Face model' starts a 500 MB download.)"""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # not by the wheel itself
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()  # on to the page
+
+
+class _Menu(_WheelNeedsClick, QComboBox):
+    pass
+
+
+class _Slider(_WheelNeedsClick, QSlider):
+    pass
+
+
 class _Switch(QWidget):
-    """Compact toggle switch with label + optional tooltip."""
+    """Toggle with its label and, under it, one plain line saying what it does."""
 
     toggled = Signal(bool)
 
     def __init__(self, text: str, initial: bool, tooltip: str = ""):
         super().__init__()
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         self._checkbox = QCheckBox(text)
         self._checkbox.setChecked(initial)
         self._checkbox.toggled.connect(self.toggled.emit)
-        if tooltip:
-            self._checkbox.setToolTip(tooltip)
         layout.addWidget(self._checkbox)
-        layout.addStretch(1)
+        if tooltip:
+            layout.addWidget(_help(tooltip, indent=44))
 
     def isChecked(self) -> bool:
         return self._checkbox.isChecked()
 
     def setChecked(self, value: bool) -> None:
         self._checkbox.setChecked(value)
+
+
+def _help(text: str, indent: int = 0) -> QLabel:
+    """One plain line under a control: what it does, and what to leave it on."""
+    label = QLabel(text)
+    label.setObjectName("help")
+    label.setWordWrap(True)
+    label.setContentsMargins(indent, 0, 0, 4)
+    return label
+
+
+def _label(new: str, old: str = "") -> str:
+    """A control's plain label. In another language: the translation of the
+    label it replaced, where the language file has one."""
+    if old and _LANG is not None:
+        translated = _LANG._(old)
+        if translated != old:
+            return translated
+    return _(new)
+
+
+def build_label() -> str:
+    """What a report should quote: this app's version, and the commit when it
+    runs from a git checkout (the README's install)."""
+    label = modules.metadata.version
+    try:
+        root = os.path.dirname(modules.globals.ROOT_DIR)
+        commit = subprocess.run(
+            ["git", "-C", root, "log", "-1", "--format=%cd %h", "--date=short"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        if commit:
+            label = f"{label} ({commit})"
+    except Exception:
+        pass  # no git, or not a checkout: the version alone
+    return label
+
+
+def hardware_line() -> str:
+    """What runs the swap on this computer: the line to send with a report."""
+    from modules.processors.frame import face_swapper
+    notes = [face_swapper.STATUS_NOTES.get("swap")]
+    if modules.globals.occlusion_mask:
+        notes.append(face_swapper.STATUS_NOTES.get("mask"))
+    line = " | ".join(n for n in notes if n)
+    if not line:
+        return ""
+    if "on CPUExecutionProvider" in line:
+        line += (" | No graphics card is in use, so live video will be slow "
+                 "(see 'Too slow' in the README).")
+    if (modules.globals.live_async_swap == "auto" and face_swapper.live_needs_smooth()
+            and not (modules.globals.many_faces or modules.globals.map_faces)):  # those do not use it
+        line += " | Smooth mode is on: the swap is too slow here to redraw the face for every picture."
+    return _("This computer: ") + line
 
 
 class MainWindow(QMainWindow):
@@ -580,291 +725,235 @@ class MainWindow(QMainWindow):
         self._start_cb = start_cb
         self._destroy_cb = destroy_cb
 
-        self.setWindowTitle(
-            f"{modules.metadata.name} {modules.metadata.version} {modules.metadata.edition}"
-        )
-        self.setMinimumSize(ROOT_WIDTH, ROOT_HEIGHT)
-        self.resize(ROOT_WIDTH, ROOT_HEIGHT)
+        self.setWindowTitle(f"{modules.metadata.name} {build_label()}")
+        self.setMinimumWidth(ROOT_WIDTH)
+        self._build()
 
+    def _build(self) -> None:
+        """(Re)creates the window's content from the settings as they are now."""
         root = QWidget()
-        self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
 
-        # Source/Target row
-        layout.addLayout(self._build_image_row())
+        # All a webcam user needs: a face photo, the camera, one button.
+        layout.addWidget(self._build_webcam_card())
 
-        # Options grid
-        layout.addWidget(self._build_options_card())
-
-        # Sliders card
-        layout.addWidget(self._build_sliders_card())
-
-        # Action buttons
-        layout.addLayout(self._build_action_row())
-
-        # Camera selection
-        layout.addWidget(self._build_camera_card())
-
-        # Status & footer
         self._status_label = QLabel("")
         self._status_label.setObjectName("statusLabel")
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_label.setWordWrap(True)
         layout.addWidget(self._status_label)
 
-        footer = QLabel("Deep Live Cam")
+        # Stays put while the status line above changes: what to send with a report.
+        self._hardware_label = QLabel(hardware_line())
+        self._hardware_label.setObjectName("help")
+        self._hardware_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hardware_label.setWordWrap(True)
+        self._hardware_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self._hardware_label)
+
+        self.btn_more = QPushButton()
+        self.btn_more.setObjectName("secondary")
+        self.btn_more.clicked.connect(lambda: self._show_more(not modules.globals.show_more))
+        layout.addWidget(self.btn_more)
+
+        # Everything else, out of the way.
+        self._more = QWidget()
+        column = QVBoxLayout(self._more)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(8)
+        self.btn_reset = QPushButton(_("Back to recommended settings"))
+        self.btn_reset.setObjectName("secondary")
+        self.btn_reset.setToolTip(_("Puts every option below back to the setting that works best for most people."))
+        self.btn_reset.clicked.connect(self._on_reset)
+        column.addWidget(self.btn_reset)
+        column.addWidget(self._build_picture_card())
+        column.addWidget(self._build_sliders_card())
+        column.addWidget(self._build_file_card())
+        footer = QLabel(_("Based on Deep-Live-Cam"))
         footer.setObjectName("linkLabel")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         footer.setCursor(Qt.CursorShape.PointingHandCursor)
-        footer.mousePressEvent = lambda _e: webbrowser.open("https://deeplivecam.net")
-        layout.addWidget(footer)
+        footer.mousePressEvent = lambda _e: webbrowser.open("https://github.com/hacksider/Deep-Live-Cam")
+        column.addWidget(footer)
+        layout.addWidget(self._more)
+        layout.addStretch(1)
 
-    # ── image row ────────────────────────────────────────────────────────
+        # The whole page scrolls: on a small screen (a 768-px laptop, Windows
+        # at 150%) nothing is squeezed and every option can be reached.
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setFrameShape(QFrame.Shape.NoFrame)
+        page.setWidget(root)
+        self.setCentralWidget(page)
+        self._show_more(modules.globals.show_more, save=False)
 
-    def _build_image_row(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(16)
+    def _show_more(self, show: bool, save: bool = True) -> None:
+        modules.globals.show_more = show
+        self._more.setVisible(show)
+        # Options kept from an earlier version are in force while hidden: say so.
+        changed = _options_changed()
+        self.btn_more.setText(
+            _("Fewer options") if show
+            else _("More options (some are changed from the recommended settings)") if changed
+            else _("More options (not needed for most people)"))
+        self.btn_more.setToolTip(
+            _("'Back to recommended settings' is in here.") if changed
+            else _("Everything here already has the recommended setting."))
+        if save:
+            save_switch_states()
+        # As tall as the page needs, up to what the screen has; the rest scrolls.
+        layout = self.centralWidget().widget().layout()
+        layout.activate()
+        width = max(self.width(), ROOT_WIDTH)
+        need = max(layout.totalHeightForWidth(width), layout.totalSizeHint().height())
+        area = self.screen().availableGeometry() if self.screen() else None
+        self.resize(width, min(need, area.height() - 80) if area else need)
+        if area and self.isVisible() and self.frameGeometry().bottom() > area.bottom():
+            self.move(self.x(), max(area.top(), area.bottom() - self.frameGeometry().height()))  # all of it on screen
 
-        # Source column
-        src_col = QVBoxLayout()
-        self.source_label = _make_image_drop(_("Source face"), (200, 200))
-        src_col.addWidget(self.source_label, alignment=Qt.AlignmentFlag.AlignCenter)
-        src_row = QHBoxLayout()
-        self.btn_select_source = QPushButton(_("Select a face"))
+    # ── the webcam, all most people need ─────────────────────────────────
+
+    def _build_webcam_card(self) -> QGroupBox:
+        card = QGroupBox(_("Webcam"))
+        row = QHBoxLayout(card)
+        row.setSpacing(20)
+
+        left = QVBoxLayout()
+        self.source_label = _make_image_drop(_("Face photo"), (200, 200))
+        source = modules.globals.source_path
+        thumb = _thumbnail(source)
+        if thumb:
+            self.source_label.setPixmap(thumb)
+        elif source and is_image(source):  # there, but not a picture that opens: not chosen
+            modules.globals.source_path, modules.globals.source_paths = None, []
+        left.addWidget(self.source_label, alignment=Qt.AlignmentFlag.AlignCenter)
+        row.addLayout(left)
+
+        steps = QVBoxLayout()
+        steps.setSpacing(6)
+        self.btn_select_source = QPushButton("1. " + _label("Choose face photo", "Select a face"))
         self.btn_select_source.setToolTip(
             _("Choose the source face image to swap onto the target. "
               "Pick several photos of the same person (front, turned left and right) "
               "for a closer likeness: their faces are averaged.")
         )
         self.btn_select_source.clicked.connect(self._on_select_source)
-        self.btn_random_face = QPushButton("🔄")
-        self.btn_random_face.setObjectName("secondary")
-        self.btn_random_face.setFixedWidth(40)
-        self.btn_random_face.setToolTip(
-            _("Get a random face from thispersondoesnotexist.com")
-        )
-        self.btn_random_face.clicked.connect(self._on_random_face)
-        src_row.addWidget(self.btn_select_source)
-        src_row.addWidget(self.btn_random_face)
-        src_col.addLayout(src_row)
+        steps.addWidget(self.btn_select_source)
+        steps.addWidget(_help(_(
+            "A clear photo of the face you want to wear. Two or three photos of the same "
+            "person (front, turned left, turned right) look more like them.")))
 
-        # Swap button column
-        swap_col = QVBoxLayout()
-        swap_col.addStretch(1)
-        self.btn_swap = QPushButton("↔")
-        self.btn_swap.setObjectName("secondary")
-        self.btn_swap.setFixedSize(44, 44)
-        self.btn_swap.setToolTip(_("Swap source and target images"))
-        self.btn_swap.clicked.connect(self._on_swap_paths)
-        swap_col.addWidget(self.btn_swap, alignment=Qt.AlignmentFlag.AlignCenter)
-        swap_col.addStretch(1)
-
-        # Target column
-        tgt_col = QVBoxLayout()
-        self.target_label = _make_image_drop(_("Target"), (200, 200))
-        tgt_col.addWidget(self.target_label, alignment=Qt.AlignmentFlag.AlignCenter)
-        self.btn_select_target = QPushButton(_("Select a target"))
-        self.btn_select_target.setToolTip(
-            _("Choose the target image or video to apply face swap to")
-        )
-        self.btn_select_target.clicked.connect(self._on_select_target)
-        tgt_col.addWidget(self.btn_select_target)
-
-        row.addLayout(src_col)
-        row.addLayout(swap_col)
-        row.addLayout(tgt_col)
-        return row
-
-    # ── options card ─────────────────────────────────────────────────────
-
-    def _build_options_card(self) -> QGroupBox:
-        card = QGroupBox(_("Options"))
-        grid = QGridLayout(card)
-        grid.setHorizontalSpacing(20)
-        grid.setVerticalSpacing(6)
-
-        def make(field, label, tip):
-            sw = _Switch(_(label), getattr(modules.globals, field), _(tip))
-            sw.toggled.connect(
-                lambda v, f=field: (
-                    setattr(modules.globals, f, v),
-                    save_switch_states(),
-                )
-            )
-            return sw
-
-        self.sw_keep_fps = make("keep_fps", "Keep fps",
-                                "Output video keeps the original frame rate")
-        self.sw_keep_audio = make("keep_audio", "Keep audio",
-                                  "Copy audio track from the source video to output")
-        self.sw_keep_frames = make("keep_frames", "Keep frames",
-                                   "Keep extracted frames on disk after processing")
-        self.sw_many_faces = make("many_faces", "Many faces",
-                                  "Swap every detected face, not just the primary one")
-        self.sw_poisson = make("poisson_blend", "Poisson Blend",
-                               "Blend face edges smoothly using Poisson blending")
-        self.sw_color_fix = make("color_correction", "Fix Blueish Cam",
-                                 "Fix blue/green color cast from some webcams")
-        self.sw_show_fps = make("show_fps", "Show FPS",
-                                "Display frames-per-second counter on the live preview")
-        self.sw_occlusion = make("occlusion_mask", "Occlusion Mask",
-                                 "Keep hands and objects in front of the swapped face")
-        self.sw_virtual_camera = make(
-            "virtual_camera", "Virtual camera",
-            "Also send the live output to the system virtual camera (the "
-            "OBS Virtual Camera device; OBS itself must not be using it), "
-            "so other apps can select it as a webcam.")
-
-        # Map faces is special — closes mapper when toggled off.
-        self.sw_map_faces = _Switch(_("Map faces"), modules.globals.map_faces,
-                                    _("Manually assign which source face maps to which target face"))
-        self.sw_map_faces.toggled.connect(self._on_map_faces_toggled)
-
-        # Layout: 3 columns of switches
-        items = [
-            self.sw_keep_fps, self.sw_keep_audio,
-            self.sw_keep_frames, self.sw_many_faces,
-            self.sw_map_faces, self.sw_show_fps,
-            self.sw_poisson, self.sw_color_fix,
-            self.sw_occlusion, self.sw_virtual_camera,
-        ]
-        for i, w in enumerate(items):
-            grid.addWidget(w, i // 3, i % 3)
-
-        # Face enhancer dropdown
-        enhancer_row = (len(items) + 2) // 3
-        enhancer_label = QLabel(_("Face Enhancer:"))
-        grid.addWidget(enhancer_label, enhancer_row, 0)
-
-        self.cb_enhancer = QComboBox()
-        self.cb_enhancer.addItems(["None", "GFPGAN", "GPEN-512", "GPEN-256"])
-        initial = "None"
-        if modules.globals.fp_ui.get("face_enhancer", False):
-            initial = "GFPGAN"
-        elif modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-            initial = "GPEN-512"
-        elif modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-            initial = "GPEN-256"
-        self.cb_enhancer.setCurrentText(initial)
-        self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
-        self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
-        grid.addWidget(self.cb_enhancer, enhancer_row, 1, 1, 2)
-
-        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
-        grid.addWidget(QLabel(_("Swap model:")), enhancer_row + 1, 0)
-        self.cb_swap_model = QComboBox()
-        self.cb_swap_model.addItems(["Auto" if name == "auto" else name for name in SWAP_MODEL_CHOICES])
-        self.cb_swap_model.setCurrentIndex(SWAP_MODEL_CHOICES.index(modules.globals.swap_model))
-        self.cb_swap_model.currentIndexChanged.connect(
-            lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
-        self.cb_swap_model.setToolTip(_(
-            "Auto and inswapper_128: the original model, drawn at 256 px on close faces where "
-            "the hardware is fast enough. hyperswap_1a_256 / 1b: 256 px, a different look. "
-            "alphaface_256: most natural close-ups, about 6x slower."))
-        grid.addWidget(self.cb_swap_model, enhancer_row + 1, 1, 1, 2)
-
-        return card
-
-    # ── sliders card ─────────────────────────────────────────────────────
-
-    def _build_sliders_card(self) -> QGroupBox:
-        card = QGroupBox(_("Refinement"))
-        grid = QGridLayout(card)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(10)
-
-        def slider(min_v, max_v, default, denom, on_change):
-            s = QSlider(Qt.Orientation.Horizontal)
-            s.setRange(int(min_v * denom), int(max_v * denom))
-            s.setValue(int(default * denom))
-            s.valueChanged.connect(lambda iv: on_change(iv / denom))
-            return s
-
-        # Transparency
-        grid.addWidget(QLabel(_("Transparency")), 0, 0)
-        self.s_transparency = slider(0.0, 1.0, 1.0, 100, self._on_transparency_change)
-        self.s_transparency.setToolTip(
-            _("Blend between original and swapped face (0% = original, 100% = fully swapped)")
-        )
-        grid.addWidget(self.s_transparency, 0, 1)
-
-        # Sharpness
-        grid.addWidget(QLabel(_("Sharpness")), 1, 0)
-        self.s_sharpness = slider(0.0, 5.0, 0.0, 10, self._on_sharpness_change)
-        self.s_sharpness.setToolTip(_("Sharpen the enhanced face output"))
-        grid.addWidget(self.s_sharpness, 1, 1)
-
-        # Mouth mask — always starts at 0 (disabled) on launch
-        grid.addWidget(QLabel(_("Mouth Mask")), 2, 0)
-        self.s_mouth = slider(0.0, 100.0, 0.0, 1,
-                              self._on_mouth_mask_change)
-        self.s_mouth.sliderPressed.connect(self._on_mouth_mask_pressed)
-        self.s_mouth.sliderReleased.connect(self._on_mouth_mask_released)
-        self.s_mouth.setToolTip(
-            _("0 = use swapped mouth, 100 = expose original mouth to chin area")
-        )
-        grid.addWidget(self.s_mouth, 2, 1)
-        return card
-
-    # ── action row ───────────────────────────────────────────────────────
-
-    def _build_action_row(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        self.btn_start = QPushButton(_("Start"))
-        self.btn_start.setToolTip(_("Begin processing the target image/video with selected face"))
-        self.btn_start.clicked.connect(self._on_start)
-
-        self.btn_destroy = QPushButton(_("Destroy"))
-        self.btn_destroy.setObjectName("danger")
-        self.btn_destroy.setToolTip(_("Stop processing and close the application"))
-        self.btn_destroy.clicked.connect(lambda: self._destroy_cb())
-
-        self.btn_preview = QPushButton(_("Preview"))
-        self.btn_preview.setObjectName("secondary")
-        self.btn_preview.setToolTip(_("Show/hide a preview of the processed output"))
-        self.btn_preview.clicked.connect(self._on_toggle_preview)
-
-        row.addWidget(self.btn_start)
-        row.addWidget(self.btn_destroy)
-        row.addWidget(self.btn_preview)
-        return row
-
-    # ── camera card ──────────────────────────────────────────────────────
-
-    def _build_camera_card(self) -> QGroupBox:
-        card = QGroupBox(_("Camera"))
-        grid = QGridLayout(card)
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(6)
-
-        # Row 0: camera selector + Live button
-        grid.addWidget(QLabel(_("Select Camera:")), 0, 0)
-        self._camera_indices, self._camera_names = get_available_cameras()
-
-        self.cb_camera = QComboBox()
+        camera_row = QHBoxLayout()
+        camera_row.addWidget(QLabel("2. " + _label("Camera", "Select Camera:")))
+        if not hasattr(self, "_camera_names"):  # asked once: a camera that Live holds may not list again
+            self._camera_indices, self._camera_names = get_available_cameras()
+        self.cb_camera = _Menu()
         if not self._camera_names or self._camera_names[0] == "No cameras found":
             self.cb_camera.addItem("No cameras found")
             self.cb_camera.setEnabled(False)
             cam_ok = False
         else:
             self.cb_camera.addItems(self._camera_names)
+            if modules.globals.camera_name in self._camera_names:
+                self.cb_camera.setCurrentIndex(self._camera_names.index(modules.globals.camera_name))
             cam_ok = True
         self.cb_camera.setToolTip(_("Select which camera to use for live mode"))
-        grid.addWidget(self.cb_camera, 0, 1)
+        self.cb_camera.currentTextChanged.connect(
+            lambda name: (setattr(modules.globals, "camera_name", name), save_switch_states()))
+        camera_row.addWidget(self.cb_camera, 1)
+        steps.addLayout(camera_row)
 
-        self.btn_live = QPushButton(_("Live"))
+        self.btn_live = QPushButton("3. " + _label("Start webcam", "Live"))
+        self.btn_live.setObjectName("primary")
         self.btn_live.setEnabled(cam_ok)
         self.btn_live.setToolTip(_("Start real-time face swap using webcam"))
         self.btn_live.clicked.connect(self._on_live)
-        grid.addWidget(self.btn_live, 0, 2)
+        steps.addWidget(self.btn_live)
+        steps.addWidget(_help(_("Close the preview window to stop.")))
 
-        # Row 1: capture resolution
-        grid.addWidget(QLabel(_("Resolution:")), 1, 0)
-        self.cb_resolution = QComboBox()
-        # 640x480 is native on virtually every webcam and the safest 30fps
-        # mode on USB 2.0. Higher tiers are 16:9 and useful when the camera
-        # supports them natively (DSLR + capture card, USB 3.0 webcams).
+        self.sw_virtual_camera = self._switch(
+            "virtual_camera", _label("Show it in Zoom, Meet, Teams", "Virtual camera"),
+            "Other apps can then pick the camera called OBS Virtual Camera and get "
+            "the swapped video (OBS must be installed, and not using that camera itself).")
+        steps.addWidget(self.sw_virtual_camera)
+        steps.addStretch(1)
+        row.addLayout(steps, 1)
+        return card
+
+    def _switch(self, field: str, label: str, tip: str) -> _Switch:
+        """A switch for one on/off setting in modules.globals, saved when flipped."""
+        sw = _Switch(label, getattr(modules.globals, field), _(tip))
+        sw.toggled.connect(
+            lambda v, f=field: (
+                setattr(modules.globals, f, v),
+                save_switch_states(),
+                self._hardware_label.setText(hardware_line()),
+            )
+        )
+        return sw
+
+    # ── more options: the webcam picture ─────────────────────────────────
+
+    def _build_picture_card(self) -> QGroupBox:
+        card = QGroupBox(_("Webcam picture"))
+        grid = QGridLayout(card)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
+        grid.setColumnStretch(1, 1)
+
+        self.sw_occlusion = self._switch(
+            "occlusion_mask", _label("Keep hands and objects in front of the face", "Occlusion Mask"),
+            "Your hand, a cup or a microphone stays visible when it passes in front of "
+            "your face. Leave on.")
+        self.sw_many_faces = self._switch(
+            "many_faces", _label("Swap everyone in the picture", "Many faces"),
+            "On: every face the camera sees gets the new face. Off: only one face.")
+        # Map faces is special — closes mapper when toggled off.
+        self.sw_map_faces = _Switch(
+            _label("A different face for each person", "Map faces"), modules.globals.map_faces,
+            _("You then choose a face photo for each person in the picture. Slower. Leave off for one person."))
+        self.sw_map_faces.toggled.connect(self._on_map_faces_toggled)
+        self.sw_mirror = self._switch(
+            "live_mirror", _("Mirror the picture"),
+            "Flips the picture left to right, as in a mirror.")
+        self.sw_show_fps = self._switch(
+            "show_fps", _label("Show speed", "Show FPS"),
+            "Shows how many pictures a second are made, on the preview only. Handy when reporting a problem.")
+        self.sw_poisson = self._switch(
+            "poisson_blend", _label("Softer face edge (slower)", "Poisson Blend"),
+            "Blends the edge of the new face into the skin. Leave off unless you see an edge.")
+        switches = [self.sw_occlusion, self.sw_many_faces, self.sw_map_faces,
+                    self.sw_mirror, self.sw_show_fps, self.sw_poisson]
+        for row, sw in enumerate(switches):
+            grid.addWidget(sw, row, 0, 1, 2)
+        row = len(switches)
+
+        def menu(label: str, box: QComboBox, tip: str) -> None:
+            nonlocal row
+            box.setAccessibleName(label)
+            box.setAccessibleDescription(_(tip))
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(box, row, 1)
+            grid.addWidget(_help(_(tip)), row + 1, 1)
+            row += 2
+
+        # Smooth mode: globals.live_async_swap is "auto", True or False.
+        self.cb_smooth = _Menu()
+        self.cb_smooth.addItems([_("Automatic"), _("Always on"), _("Off")])
+        self.cb_smooth.setCurrentIndex(_SMOOTH_CHOICES.index(modules.globals.live_async_swap))
+        self.cb_smooth.currentIndexChanged.connect(
+            lambda i: (setattr(modules.globals, "live_async_swap", _SMOOTH_CHOICES[i]), save_switch_states(),
+                       self._hardware_label.setText(hardware_line())))
+        menu(_label("Smooth mode", "Async swap"), self.cb_smooth,
+             "For a slow computer: the picture stays smooth while the mouth and eyes follow a "
+             "moment behind. Automatic turns it on only where the swap is too slow without it. "
+             "Used with one face, not with the two switches for several people.")
+
+        self.cb_resolution = _Menu()
+        # 1280 x 720 is what video calls show. Higher tiers are useful when the
+        # camera supports them natively (DSLR + capture card, USB 3.0 webcams).
         self._resolution_options = [
             ("640 x 480", (640, 480)),
             ("960 x 540 (qHD)", (960, 540)),
@@ -877,19 +966,40 @@ class MainWindow(QMainWindow):
         idx = next((i for i, (_, wh) in enumerate(self._resolution_options) if wh == cur), 0)
         self.cb_resolution.setCurrentIndex(idx)
         self.cb_resolution.currentIndexChanged.connect(self._on_resolution_change)
-        self.cb_resolution.setToolTip(_(
-            "Requested webcam resolution. Camera may negotiate to its "
-            "nearest supported size — actual size printed in console as "
-            "'[VideoCapturer] WxH @ FPS'. Applies on next Live start.\n\n"
-            "640x480 is native on virtually every webcam and the safest "
-            "30fps choice. qHD often works too. HD/FHD typically drop to "
-            "~10fps on USB 2.0 webcams due to isochronous bandwidth limits."
-        ))
-        grid.addWidget(self.cb_resolution, 1, 1, 1, 2)
+        menu(_label("Picture size", "Resolution:"), self.cb_resolution,
+             "Asked from the camera at the next start; it gives the nearest size it has. "
+             "1280 x 720 looks best in video calls. Pick 640 x 480 if the video stutters.")
 
-        # Row 2: face detection size
-        grid.addWidget(QLabel(_("Det size:")), 2, 0)
-        self.cb_det_size = QComboBox()
+        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
+        self.cb_swap_model = _Menu()
+        self.cb_swap_model.addItems(["Auto" if name == "auto" else name for name in SWAP_MODEL_CHOICES])
+        self.cb_swap_model.setCurrentIndex(SWAP_MODEL_CHOICES.index(modules.globals.swap_model))
+        self.cb_swap_model.currentIndexChanged.connect(
+            lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
+        self.cb_swap_model.setToolTip(_(
+            "Auto and inswapper_128: the original model, drawn at 256 px on close faces where "
+            "the hardware is fast enough. hyperswap_1a_256 / 1b: 256 px, a different look. "
+            "alphaface_256: most natural close-ups, about 6x slower."))
+        menu(_label("Face model", "Swap model:"), self.cb_swap_model,
+             "Leave on Auto (inswapper_128, the original). The others draw the face "
+             "differently and need a download of about 500 MB.")
+
+        self.cb_enhancer = _Menu()
+        self.cb_enhancer.addItems(["None", "GFPGAN", "GPEN-512", "GPEN-256"])
+        initial = "None"
+        if modules.globals.fp_ui.get("face_enhancer", False):
+            initial = "GFPGAN"
+        elif modules.globals.fp_ui.get("face_enhancer_gpen512", False):
+            initial = "GPEN-512"
+        elif modules.globals.fp_ui.get("face_enhancer_gpen256", False):
+            initial = "GPEN-256"
+        self.cb_enhancer.setCurrentText(initial)
+        self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
+        menu(_label("Extra face detail", "Face Enhancer:"), self.cb_enhancer,
+             "Redraws the face with more detail, which makes live video much slower. "
+             "Leave on None for the webcam; it suits photos and video files.")
+
+        self.cb_det_size = _Menu()
         self._det_size_options = [160, 320, 640]
         for v in self._det_size_options:
             self.cb_det_size.addItem(f"{v} x {v}")
@@ -901,46 +1011,147 @@ class MainWindow(QMainWindow):
             cur_det = (modules.globals.DEFAULT_DET_SIZE
                        if modules.globals.DEFAULT_DET_SIZE in self._det_size_options
                        else self._det_size_options[-1])
-        idx = self._det_size_options.index(cur_det)
-        self.cb_det_size.setCurrentIndex(idx)
+        self.cb_det_size.setCurrentIndex(self._det_size_options.index(cur_det))
         self.cb_det_size.currentIndexChanged.connect(self._on_det_size_change)
-        self.cb_det_size.setToolTip(_(
-            "Face detection input resolution. Lower = faster, less accurate at "
-            "distance. Changes take effect on next face analyser init."
-        ))
-        grid.addWidget(self.cb_det_size, 2, 1, 1, 2)
-
-        # Row 3: async swap
-        self.sw_async_swap = _Switch(
-            _("Async swap"), modules.globals.live_async_swap,
-            _("Run the swap model in the background so the live preview stays "
-              "responsive when the model is slow (CPU, Apple Silicon, older "
-              "GPUs). The face follows the head's position on every frame, but "
-              "expressions update only as fast as the model runs — on a slow "
-              "CPU the face can lag a second or more behind the preview. "
-              "Single-face mode only: not used with Many faces or Map faces."),
-        )
-        self.sw_async_swap.toggled.connect(
-            lambda v: (
-                setattr(modules.globals, "live_async_swap", v),
-                save_switch_states(),
-            )
-        )
-        grid.addWidget(self.sw_async_swap, 3, 0, 1, 3)
-
-        grid.setColumnStretch(1, 1)
+        menu(_label("Face search size", "Det size:"), self.cb_det_size,
+             "Leave on 640: it finds the face most reliably. Smaller is a little faster "
+             "but loses faces further from the camera.")
         return card
+
+    # ── more options: fine tuning ────────────────────────────────────────
+
+    def _build_sliders_card(self) -> QGroupBox:
+        card = QGroupBox(_("Fine tuning (back to these values at every start)"))
+        grid = QGridLayout(card)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
+        grid.setColumnStretch(1, 1)
+
+        def slider(row, label, tip, min_v, max_v, value, denom, on_change):
+            s = _Slider(Qt.Orientation.Horizontal)
+            s.setAccessibleName(label)
+            s.setAccessibleDescription(_(tip))
+            s.setRange(int(min_v * denom), int(max_v * denom))
+            s.setValue(int(value * denom))
+            s.valueChanged.connect(lambda iv: on_change(iv / denom))
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(s, row, 1)
+            grid.addWidget(_help(_(tip)), row + 1, 1)
+            return s
+
+        self.s_transparency = slider(
+            0, _label("Swap strength", "Transparency"),
+            "All the way right shows the new face completely; lower lets your own face show through.",
+            0.0, 1.0, modules.globals.opacity, 100, self._on_transparency_change)
+        self.s_sharpness = slider(
+            2, _label("Extra sharpening", "Sharpness"),
+            "Makes the face area crisper. Too much looks grainy. All the way left is off.",
+            0.0, 5.0, modules.globals.sharpness, 10, self._on_sharpness_change)
+        # Mouth mask — always starts at 0 (disabled) on launch
+        self.s_mouth = slider(
+            4, _label("Show my real mouth", "Mouth Mask"),
+            "All the way left keeps the new face's mouth; further right shows more of your own mouth and chin.",
+            0.0, 100.0, modules.globals.mouth_mask_size, 1, self._on_mouth_mask_change)
+        self.s_mouth.sliderPressed.connect(self._on_mouth_mask_pressed)
+        self.s_mouth.sliderReleased.connect(self._on_mouth_mask_released)
+        return card
+
+    # ── more options: a photo or video file instead of the webcam ────────
+
+    def _build_file_card(self) -> QGroupBox:
+        card = QGroupBox(_("Swap a face in a photo or video file"))
+        row = QHBoxLayout(card)
+        row.setSpacing(20)
+
+        self.target_label = _make_image_drop(_("Photo or video"), (200, 200))
+        thumb = _thumbnail(modules.globals.target_path)
+        if thumb:
+            self.target_label.setPixmap(thumb)
+        row.addWidget(self.target_label, alignment=Qt.AlignmentFlag.AlignTop)
+
+        column = QVBoxLayout()
+        column.setSpacing(6)
+        self.btn_select_target = QPushButton(_label("Choose photo or video", "Select a target"))
+        self.btn_select_target.setToolTip(
+            _("Choose the target image or video to apply face swap to")
+        )
+        self.btn_select_target.clicked.connect(self._on_select_target)
+        column.addWidget(self.btn_select_target)
+
+        buttons = QHBoxLayout()
+        self.btn_start = QPushButton(_label("Save the swapped file", "Start"))
+        self.btn_start.setToolTip(_("Begin processing the target image/video with selected face"))
+        self.btn_start.clicked.connect(self._on_start)
+        self.btn_start.setEnabled(not getattr(self, "_switching", 0))  # rebuilt while a model loads
+        self.btn_preview = QPushButton(_("Preview"))
+        self.btn_preview.setObjectName("secondary")
+        self.btn_preview.setToolTip(_("Show/hide a preview of the processed output"))
+        self.btn_preview.clicked.connect(self._on_toggle_preview)
+        buttons.addWidget(self.btn_start)
+        buttons.addWidget(self.btn_preview)
+        column.addLayout(buttons)
+        column.addWidget(_help(_(
+            "Uses the face photo chosen at the top. This is not the webcam: it makes a new file.")))
+
+        extras = QHBoxLayout()
+        self.btn_swap = QPushButton(_("Swap the two photos"))
+        self.btn_swap.setObjectName("secondary")
+        self.btn_swap.setToolTip(_("Swap source and target images"))
+        self.btn_swap.clicked.connect(self._on_swap_paths)
+        self.btn_random_face = QPushButton(_("Try a random face"))
+        self.btn_random_face.setObjectName("secondary")
+        self.btn_random_face.setToolTip(
+            _("Get a random face from thispersondoesnotexist.com")
+        )
+        self.btn_random_face.clicked.connect(self._on_random_face)
+        extras.addWidget(self.btn_swap)
+        extras.addWidget(self.btn_random_face)
+        column.addLayout(extras)
+
+        self.sw_keep_fps = self._switch("keep_fps", _label("Keep the video's speed", "Keep fps"),
+                                        "The new video keeps the frame rate of the original.")
+        self.sw_keep_audio = self._switch("keep_audio", _label("Keep the sound", "Keep audio"),
+                                          "The new video keeps the sound of the original.")
+        self.sw_keep_frames = self._switch("keep_frames", _label("Keep the working files", "Keep frames"),
+                                           "Leaves the temporary pictures on disk afterwards. Only for finding a fault.")
+        for sw in (self.sw_keep_fps, self.sw_keep_audio, self.sw_keep_frames):
+            column.addWidget(sw)
+        row.addLayout(column, 1)
+        return card
+
+    def _on_reset(self) -> None:
+        """Every option back to what this app ships with. The face photo, the
+        camera and the virtual camera switch are a set-up, not options: kept."""
+        was_model, was_det = modules.globals.swap_model, modules.globals.det_size
+        if modules.globals.map_faces:
+            close_mapper_window()  # as when its switch is turned off
+        for key, value in _DEFAULTS.items():
+            if key not in _SET_UP:
+                setattr(modules.globals, key, copy.deepcopy(value))
+        modules.globals.opacity, modules.globals.sharpness = 1.0, 0.0
+        modules.globals.face_swapper_enabled = True
+        modules.globals.mouth_mask_size, modules.globals.mouth_mask = 0.0, False
+        save_switch_states()
+        self._build()
+        if modules.globals.det_size != was_det:
+            reset_face_analyser()
+        if _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible():
+            get_frame_processors_modules(modules.globals.frame_processors)  # the enhancer is off again
+        if modules.globals.swap_model != was_model:
+            self._on_swap_model_change(modules.globals.swap_model)
+        else:
+            update_status("Back to the recommended settings.")
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):
-            _label, wh = self._resolution_options[idx]
+            _label_text, wh = self._resolution_options[idx]
             modules.globals.capture_resolution = wh
             save_switch_states()
             # Pre-translate the static template; append the dynamic size after
             # so the message still participates in localization (update_status
             # only translates whole-string keys).
             update_status(
-                _("Capture resolution set (applies on next Live start):")
+                _("Picture size, used from the next webcam start:")
                 + f" {wh[0]}x{wh[1]}"
             )
 
@@ -974,11 +1185,16 @@ class MainWindow(QMainWindow):
         images = [p for p in paths if is_image(p)]
         if images:
             path = images[0]
+            thumb = _thumbnail(path)
+            if thumb is None:  # e.g. a download that was cut off: the photo chosen before stays
+                self.set_status(_("That photo could not be opened. Choose another one."))
+                return
             modules.globals.source_path = path
             modules.globals.source_paths = images
             _RECENT_SOURCE_DIR = os.path.dirname(path)
-            self.source_label.setPixmap(render_image_preview(path, (200, 200)))
+            self.source_label.setPixmap(thumb)
             self.source_label.setText("")
+            save_switch_states()  # remembered for the next start
             if len(images) > 1:
                 self.set_status(_("{n} source photos: their faces are averaged into one.").format(n=len(images)))
         elif not paths:
@@ -986,7 +1202,7 @@ class MainWindow(QMainWindow):
         else:
             modules.globals.source_path = None
             self.source_label.clear()
-            self.source_label.setText(_("Source face"))
+            self.source_label.setText(_("Face photo"))
 
     def _on_select_target(self) -> None:
         global _RECENT_TARGET_DIR
@@ -999,22 +1215,20 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        if is_image(path):
+        if is_image(path) or is_video(path):
+            thumb = _thumbnail(path)
+            if thumb is None and is_image(path):
+                self.set_status(_("That photo could not be opened. Choose another one."))
+                return
             modules.globals.target_path = path
             _RECENT_TARGET_DIR = os.path.dirname(path)
-            self.target_label.setPixmap(render_image_preview(path, (200, 200)))
-            self.target_label.setText("")
-        elif is_video(path):
-            modules.globals.target_path = path
-            _RECENT_TARGET_DIR = os.path.dirname(path)
-            pm = render_video_preview(path, (200, 200))
-            if pm:
-                self.target_label.setPixmap(pm)
+            if thumb:
+                self.target_label.setPixmap(thumb)
                 self.target_label.setText("")
         else:
             modules.globals.target_path = None
             self.target_label.clear()
-            self.target_label.setText(_("Target"))
+            self.target_label.setText(_("Photo or video"))
 
     def _on_random_face(self) -> None:
         if _PREVIEW is not None:
@@ -1073,6 +1287,7 @@ class MainWindow(QMainWindow):
     def _on_map_faces_toggled(self, value: bool) -> None:
         modules.globals.map_faces = value
         save_switch_states()
+        self._hardware_label.setText(hardware_line())
         if not value:
             close_mapper_window()
 
@@ -1095,13 +1310,14 @@ class MainWindow(QMainWindow):
         modules.globals.swap_model = name
         save_switch_states()
         download = " (a first use downloads 400 to 560 MB)" if (_wanted_model() or SWAPPER_AUTO) in SWAPPER_256 else ""
-        update_status(f"Swap model: {name}. Loading it{download}; "
+        update_status(f"Face model: {name}. Loading it{download}; "
                       "the current one keeps running until then...")
         # No Start until it is in place: a render would change model partway.
         self._switching = getattr(self, "_switching", 0) + 1
         self.btn_start.setEnabled(False)
 
         def switched(_result) -> None:
+            self._hardware_label.setText(hardware_line())
             self._switching -= 1
             if not self._switching:
                 self.btn_start.setEnabled(True)
@@ -1113,17 +1329,14 @@ class MainWindow(QMainWindow):
         pct = int(value * 100)
         if pct == 0:
             modules.globals.fp_ui["face_enhancer"] = False
-            update_status("Transparency set to 0% - Face swapping disabled.")
-        elif pct == 100:
-            modules.globals.face_swapper_enabled = True
-            update_status("Transparency set to 100%.")
+            update_status("Swap strength 0%: the face is not swapped.")
         else:
             modules.globals.face_swapper_enabled = True
-            update_status(f"Transparency set to {pct}%")
+            update_status(f"Swap strength {pct}%")
 
     def _on_sharpness_change(self, value: float) -> None:
         modules.globals.sharpness = value
-        update_status(f"Sharpness set to {value:.1f}")
+        update_status(f"Extra sharpening {value:.1f}")
 
     def _on_mouth_mask_change(self, value: float) -> None:
         modules.globals.mouth_mask_size = value
@@ -1168,7 +1381,8 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         """While a job runs in the background, nothing that changes what it reads."""
         widgets = (self.btn_start, self.btn_select_source, self.btn_select_target,
-                   self.btn_swap, self.btn_live, self.sw_map_faces, self.cb_swap_model)
+                   self.btn_swap, self.btn_live, self.sw_map_faces, self.cb_swap_model,
+                   self.btn_reset)  # a reset rebuilds these widgets, enabled
         if busy:
             self._enabled_before = {w: w.isEnabled() for w in widgets}
         for w in widgets:
@@ -1227,7 +1441,7 @@ class MainWindow(QMainWindow):
             return
         if not modules.globals.map_faces:
             if modules.globals.source_path is None:
-                update_status("Please select a source image first")
+                update_status("Choose a face photo first (step 1).")
                 return
             from modules import face_analyser
             from modules.processors.frame import face_swapper
@@ -1240,20 +1454,22 @@ class MainWindow(QMainWindow):
                 if modules.globals.occlusion_mask:
                     face_swapper.get_occluders()
             except Exception as error:
-                update_status(f"Live could not start: {error}")
+                update_status(f"The webcam could not start: {error}")
                 return
-            # What runs, and on which hardware: the lines to send when asking for help.
-            notes = [face_swapper.STATUS_NOTES.get("swap")]
-            if modules.globals.occlusion_mask:
-                notes.append(face_swapper.STATUS_NOTES.get("mask"))
-            update_status(" | ".join(n for n in notes if n) or "Live")
+            # What runs, and on which hardware: the line to send when asking for
+            # help. It has its own place: the status line is overwritten at once
+            # (by "Virtual camera on", for one).
+            face_swapper.keep_live_choices()  # made now, not at Live's first frames: saved below
+            self._hardware_label.setText(hardware_line())
+            save_switch_states()  # with what was chosen for this machine (globals.tuned)
+            update_status("The webcam is on. Close the preview window to stop.")
             _open_webcam_preview(camera_index)
         else:
             modules.globals.source_target_map = []
             _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
 
     def closeEvent(self, event):
-        # Treat OS-level close as Destroy click
+        save_switch_states()  # whatever Live chose for this machine after the last save
         self._destroy_cb()
         event.accept()
 
@@ -1338,29 +1554,78 @@ class _CaptureWorker(QThread):
         self._stop = stop_event
 
     def run(self) -> None:
-        last_frame_at = time.monotonic()
+        # perf_counter: time.monotonic() moves in 15.6 ms steps on Windows before
+        # Python 3.13, which is half a frame; _carried_on divides two such differences.
+        last_frame_at = time.perf_counter()
         while not self._stop.is_set():
             ret, frame = self._cap.read()
             if not ret:
-                if time.monotonic() - last_frame_at > CAMERA_SILENCE_S:
+                if time.perf_counter() - last_frame_at > CAMERA_SILENCE_S:
                     update_status("The camera stopped sending pictures. Is another app using it? "
-                                  "Click Live to try again.")
+                                  "Click '3. Start webcam' to try again.")
                     self._stop.set()
                     break
                 time.sleep(0.01)
                 continue
-            last_frame_at = time.monotonic()
+            last_frame_at = time.perf_counter()
+            shot = (frame, last_frame_at)  # with its camera time: see _carried_on
             try:
-                self._queue.put_nowait(frame)
+                self._queue.put_nowait(shot)
             except queue.Full:
                 try:
                     self._queue.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    self._queue.put_nowait(frame)
+                    self._queue.put_nowait(shot)
                 except queue.Full:
                     pass
+
+
+def _swap_off_loop() -> bool:
+    """Whether Live runs the swap model off its loop (AsyncLiveSwapper), so the
+    picture keeps the camera's pace. Smooth mode (globals.live_async_swap) is
+    True, False, or "auto": where the swap model is too slow to keep up."""
+    choice = modules.globals.live_async_swap
+    if choice == "auto":
+        from modules.processors.frame.face_swapper import live_needs_smooth
+        return live_needs_smooth()
+    return choice is True
+
+
+def _look_now(have_face: bool, ahead: bool, age: float) -> bool:
+    """Whether Live looks for the face in this frame: always without one, and
+    while ahead of the camera; else once the last look is ``age`` old enough.
+    Also where a look is slow: looking less often then (tried: at most half of
+    the time, tests/live_replay.py --slow-ms 150 --slow-look-ms 100) gave 19
+    pictures a second for 7, with the swap 45 px off a moving head for 2."""
+    return not have_face or ahead or age >= DETECT_EVERY_S
+
+
+def _carried_on(face, earlier, seen_at: float, now: float):
+    """``face``, found in the frame shot at ``seen_at``, where it is at ``now``
+    if it kept moving as it has since ``earlier``: (key points, camera time)
+    of the look before. ``face`` itself when that cannot be told."""
+    kps = getattr(face, "kps", None)
+    if not isinstance(face, dict) or kps is None or earlier is None or earlier[0] is None:
+        return face
+    gap, lead = seen_at - earlier[1], now - seen_at
+    if not (0 < gap <= CARRY_MAX_GAP_S and 0 < lead <= CARRY_MAX_LEAD_S):
+        return face
+    # Never further than the two looks were apart: two looks one frame apart,
+    # carried three frames on, would triple the detector's own jitter.
+    moved = (kps - earlier[0]) * min(lead / gap, 1.0)
+    eyes = float(np.linalg.norm(kps[1] - kps[0]))
+    if float(np.abs(moved).max()) > eyes:  # not a head moving: the detector changed faces
+        return face
+    shift = moved.mean(axis=0)
+    carried = type(face)(face)  # a copy: the detection stays as it was found
+    carried.kps = kps + moved
+    if face.bbox is not None:
+        carried.bbox = face.bbox + np.tile(shift, 2)
+    if face.landmark_2d_106 is not None:  # the mouth mask's points
+        carried.landmark_2d_106 = face.landmark_2d_106 + shift
+    return carried
 
 
 class _ProcessingWorker(QThread):
@@ -1389,16 +1654,24 @@ class _ProcessingWorker(QThread):
         fps_update_interval = 0.5
         frame_count = 0
         fps = 0.0
-        det_count = 0
         cached_target_face = None
         cached_many_faces = None
-        det_interval = max(1, round(self._fps * 0.08))
+        looked_at = 0.0     # camera time of the frame the face was last looked for in
+        found_at = 0.0      # ... of the frame cached_target_face was found in
+        earlier = None      # (key points, camera time) of the find before that one
+        look_cost = 0.01    # seconds one look takes, averaged
+        free_at = time.perf_counter()
 
         while not self._stop.is_set():
             try:
-                frame = self._cq.get(timeout=0.05)
+                shot = self._cq.get(timeout=0.05)
             except queue.Empty:
                 continue
+            got_at = time.perf_counter()
+            # A bare frame (no camera time with it) counts as shot now.
+            frame, shot_at = shot if isinstance(shot, tuple) else (shot, got_at)
+            # Waited for the camera longer than a look takes: looking is free.
+            ahead = got_at - free_at > look_cost
 
             try:
                 temp_frame = frame
@@ -1438,29 +1711,41 @@ class _ProcessingWorker(QThread):
                             last_source_key = source_key
                             reported_source_error = None
 
-                    det_count += 1
-                    if det_count % det_interval == 0:
-                        if modules.globals.many_faces:
-                            cached_target_face = None
-                            cached_many_faces = detect_many_faces_fast(temp_frame)
+                    if modules.globals.many_faces:
+                        # Several faces are not told apart from one frame to
+                        # the next, so none is carried on: look every time.
+                        cached_target_face = None
+                        earlier = None
+                        cached_many_faces = detect_many_faces_fast(temp_frame)
+                        target_face = None
+                    elif _look_now(cached_target_face is not None, ahead, shot_at - looked_at):
+                        look_from = time.perf_counter()
+                        detected_face = detect_one_face_fast(temp_frame)
+                        look_cost += 0.2 * (time.perf_counter() - look_from - look_cost)
+                        if detected_face is not None:
+                            earlier = (getattr(cached_target_face, "kps", None), found_at)
+                            cached_target_face = detected_face
+                            found_at = shot_at
+                            face_seen_at = time.monotonic()
                         else:
-                            detected_face = detect_one_face_fast(temp_frame)
-                            if detected_face is not None:
-                                cached_target_face = detected_face
-                                face_seen_at = time.monotonic()
-                            elif (
+                            earlier = None  # held where it was, not carried on
+                            if (
                                 not modules.globals.occlusion_mask
                                 or not occlusion_mask_ready()
                                 or time.monotonic() - face_seen_at > OCCLUDED_FACE_HOLD_S
                             ):
                                 cached_target_face = None
-                            cached_many_faces = None
+                        looked_at = shot_at
+                        cached_many_faces = None
+                        target_face = cached_target_face
+                    else:
+                        target_face = _carried_on(cached_target_face, earlier, found_at, shot_at)
 
                     cached_faces = None
                     if cached_many_faces:
                         cached_faces = cached_many_faces
-                    elif cached_target_face is not None:
-                        cached_faces = [cached_target_face]
+                    elif target_face is not None:
+                        cached_faces = [target_face]
 
                     # Fast detection skips the 2d106 landmark model, but the mouth
                     # mask needs it. Attach landmarks on demand (computed once per
@@ -1493,22 +1778,22 @@ class _ProcessingWorker(QThread):
                                     if hasattr(t_face, "bbox") and t_face.bbox is not None:
                                         swapped_bboxes.append(t_face.bbox.astype(int))
                                 temp_frame = result
-                            elif cached_target_face is not None:
-                                if modules.globals.live_async_swap:
+                            elif target_face is not None:
+                                if _swap_off_loop():
                                     if async_swapper is None:
                                         async_swapper = fp.AsyncLiveSwapper()
                                     temp_frame = async_swapper.swap(
-                                        source_image, cached_target_face, temp_frame
+                                        source_image, target_face, temp_frame
                                     )
                                 else:
                                     temp_frame = fp.swap_face(
-                                        source_image, cached_target_face, temp_frame
+                                        source_image, target_face, temp_frame
                                     )
                                 if (
-                                    hasattr(cached_target_face, "bbox")
-                                    and cached_target_face.bbox is not None
+                                    hasattr(target_face, "bbox")
+                                    and target_face.bbox is not None
                                 ):
-                                    swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                                    swapped_bboxes.append(target_face.bbox.astype(int))
                             temp_frame = fp.apply_post_processing(temp_frame, swapped_bboxes)
                         else:
                             temp_frame = fp.process_frame(source_image, temp_frame)
@@ -1520,7 +1805,7 @@ class _ProcessingWorker(QThread):
                     elif face_lost_at is None:
                         face_lost_at = time.monotonic()
                     if async_swapper is not None and (
-                        not modules.globals.live_async_swap
+                        not _swap_off_loop()
                         or (
                             face_lost_at is not None
                             and time.monotonic() - face_lost_at > ASYNC_SWAP_FACE_LOSS_GRACE_S
@@ -1533,6 +1818,7 @@ class _ProcessingWorker(QThread):
                     # from a fresh detection and a fresh async result.
                     cached_target_face = None
                     cached_many_faces = None
+                    earlier = None
                     if async_swapper is not None:
                         async_swapper.clear()
                     for fp in frame_processors:
@@ -1553,7 +1839,8 @@ class _ProcessingWorker(QThread):
                 if repr(error) != reported_frame_error:
                     reported_frame_error = repr(error)
                     traceback.print_exc()
-                    update_status(f"Live: {error} (showing the camera without it; details in the console)")
+                    update_status(f"The webcam picture is shown without the swap: {error} "
+                                  "(details in the console)")
 
             current_time = time.time()
             frame_count += 1
@@ -1573,10 +1860,10 @@ class _ProcessingWorker(QThread):
                             fps=round(self._fps) or 30,
                             fmt=pyvirtualcam.PixelFormat.BGR,
                         )
-                        update_status(f"Virtual camera on: {virtual_cam.device}")
+                        update_status(f"In Zoom, Meet or Teams, choose the camera '{virtual_cam.device}'.")
                     virtual_cam.send(np.ascontiguousarray(temp_frame))
                 except Exception as e:
-                    update_status(f"Virtual camera unavailable: {e}")
+                    update_status(f"'Show it in Zoom, Meet, Teams' is not working (no virtual camera): {e}")
                     if virtual_cam:
                         virtual_cam.close()
                     virtual_cam = False
@@ -1603,6 +1890,7 @@ class _ProcessingWorker(QThread):
                     self._pq.put_nowait(temp_frame)
                 except queue.Full:
                     pass
+            free_at = time.perf_counter()
 
         if async_swapper is not None:
             async_swapper.close()
@@ -1642,7 +1930,9 @@ class WebcamPreviewWindow(QWidget):
             f"{self._cap.actual_height}@{camera_fps:.0f}fps"
         )
 
-        self._capture_queue: queue.Queue = queue.Queue(maxsize=2)
+        # One slot: the loop always takes the newest picture. A second slot
+        # only made every frame one camera frame older on a busy machine.
+        self._capture_queue: queue.Queue = queue.Queue(maxsize=1)
         self._processed_queue: queue.Queue = queue.Queue(maxsize=2)
         self._stop_event = threading.Event()
 
@@ -1669,8 +1959,13 @@ class WebcamPreviewWindow(QWidget):
             bgr_frame = self._processed_queue.get_nowait()
         except queue.Empty:
             return
-        bgr_frame = fit_image_to_size(bgr_frame, self.width(), self.height())
-        self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
+        # In the screen's own pixels: sized in points, a Retina or 150%-scaled
+        # screen stretched the picture to twice the pixels and showed it soft.
+        ratio = self.devicePixelRatioF()
+        bgr_frame = fit_image_to_size(bgr_frame, round(self.width() * ratio), round(self.height() * ratio))
+        pixmap = _bgr_to_qpixmap(bgr_frame)
+        pixmap.setDevicePixelRatio(ratio)
+        self._image_label.setPixmap(pixmap)
 
     def closeEvent(self, event) -> None:
         # __init__ can bail out before these exist (e.g. the camera fails to open),

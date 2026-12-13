@@ -268,12 +268,13 @@ class OcclusionAlphaTest(unittest.TestCase):
 
 
 class OccluderAutoSelectTest(unittest.TestCase):
-    def _loaded(self, pass_ms):
+    def _loaded(self, pass_ms, tuned=None):
         loaded = []
         with patch.object(face_swapper, "_OCCLUDERS", None), \
              patch.object(face_swapper, "OCCLUDER_NAMES", []), \
              patch.object(face_swapper, "_load_occluder", lambda name: loaded.append(name) or name), \
              patch.object(face_swapper, "_occluder_pass_ms", lambda _session: pass_ms), \
+             patch.object(modules.globals, "tuned", {} if tuned is None else tuned), \
              patch.object(face_swapper, "update_status", lambda *_: None):
             face_swapper.get_occluders()
         return loaded
@@ -284,6 +285,13 @@ class OccluderAutoSelectTest(unittest.TestCase):
     def test_slow_hardware_keeps_one_model(self):
         self.assertEqual(self._loaded(6.0), ["xseg_2"])
 
+    def test_the_choice_is_kept_for_the_next_start(self):
+        # A machine at the 4 ms line must not get one mask on one start and two on the next.
+        tuned = {}
+        self.assertEqual(self._loaded(3.9, tuned), ["xseg_2", "xseg_3"])
+        self.assertEqual(self._loaded(4.4, tuned), ["xseg_2", "xseg_3"])
+        self.assertEqual(list(tuned.values()), [True])
+
     def test_a_missing_second_model_leaves_the_first_one_working(self):
         def load(name):
             if name == "xseg_3":
@@ -293,6 +301,7 @@ class OccluderAutoSelectTest(unittest.TestCase):
         with patch.object(face_swapper, "_OCCLUDERS", None), \
              patch.object(face_swapper, "OCCLUDER_NAMES", []), \
              patch.object(face_swapper, "_load_occluder", load), \
+             patch.object(modules.globals, "tuned", {}), \
              patch.object(face_swapper, "_occluder_pass_ms", lambda _session: 1.5), \
              patch.object(face_swapper, "update_status", lambda *_: None):
             self.assertEqual(face_swapper.get_occluders(), ["xseg_2"])
@@ -328,6 +337,7 @@ class FaceHoldTest(unittest.TestCase):
              patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
              patch.object(ui, "update_status", lambda *_: None), \
              patch.object(ui, "OCCLUDED_FACE_HOLD_S", hold_s), \
+             patch.object(ui, "_look_now", lambda *_: True), \
              patch.object(modules.globals, "occlusion_mask", occlusion_mask), \
              patch.object(face_swapper, "_OCCLUDERS", occluders), \
              patch.object(modules.globals, "map_faces", False), \
@@ -336,7 +346,7 @@ class FaceHoldTest(unittest.TestCase):
              patch.object(modules.globals, "live_async_swap", False), \
              patch.object(modules.globals, "virtual_camera", False), \
              patch.object(modules.globals, "source_path", "A"):
-            # At 10 fps the detector runs on every frame.
+            # The detector runs on every frame (_look_now).
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
             worker.start()
             try:

@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -399,7 +399,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
         modules.globals.mouth_mask = False
         modules.globals.source_path = "A"
         modules.globals.live_async_swap = True
-        self.addCleanup(setattr, modules.globals, "live_async_swap", False)
+        self.addCleanup(setattr, modules.globals, "live_async_swap", "auto")  # the default
         self.addCleanup(setattr, modules.globals, "map_faces", False)
 
         def feed(after=0.0):
@@ -412,9 +412,10 @@ class AsyncSwapWorkerTest(unittest.TestCase):
              patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
              patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
              patch.object(ui, "update_status", lambda *_: None), \
+             patch.object(ui, "_look_now", lambda *_: True), \
              patch.object(modules.globals, "occlusion_mask", False), \
              patch.object(ui, "ASYNC_SWAP_FACE_LOSS_GRACE_S", 0.2):
-            # At 10 fps the detector runs on every frame.
+            # The detector runs on every frame (_look_now).
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
             worker.start()
             try:
@@ -463,7 +464,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
             def process_frame_v2(frame):
                 return frame
 
-        detections = iter(["A", "B", "C"])
+        detections = iter(["A", "B"])
         capture_q = queue.Queue(maxsize=2)
         processed_q = queue.Queue(maxsize=2)
         stop = threading.Event()
@@ -472,7 +473,7 @@ class AsyncSwapWorkerTest(unittest.TestCase):
         modules.globals.mouth_mask = False
         modules.globals.source_path = "A"
         modules.globals.live_async_swap = True
-        self.addCleanup(setattr, modules.globals, "live_async_swap", False)
+        self.addCleanup(setattr, modules.globals, "live_async_swap", "auto")  # the default
         self.addCleanup(setattr, modules.globals, "map_faces", False)
 
         def feed(map_faces=False):
@@ -484,21 +485,197 @@ class AsyncSwapWorkerTest(unittest.TestCase):
              patch.object(ui, "get_one_face", lambda *_: object()), \
              patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
              patch.object(ui, "detect_one_face_fast", lambda *_: next(detections)), \
+             patch.object(ui, "_look_now", lambda have_face, *_: not have_face), \
              patch.object(ui, "update_status", lambda *_: None):
-            # At 30 fps the detector runs on every second single-face frame.
+            # The detector runs only while no face is held (_look_now).
             worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)
             worker.start()
             try:
-                for _ in range(4):  # detections on the 2nd and 4th
+                for _ in range(4):  # "A" is found in the 1st and kept
                     feed()
                 feed(map_faces=True)
-                feed()  # no detection here: "B" is stale
-                feed()  # detection
+                feed()  # "A" is stale: looked for again, "B"
+                feed()
             finally:
                 stop.set()
                 worker.wait(5000)
 
-        self.assertEqual(swapped, ["A", "A", "B", "C"])
+        self.assertEqual(swapped, ["A", "A", "A", "A", "B", "B"])
+
+
+class LivePaceTest(unittest.TestCase):
+    """Where the swap is drawn follows the camera's clock, not a frame count."""
+
+    def test_the_face_is_looked_for_by_time(self):
+        # Every 2nd frame at 30 fps and every 5th at 60, counted in processed
+        # frames, drew the swap up to a second behind on a slow machine.
+        self.assertTrue(ui._look_now(False, False, 0.0))   # no face yet: at once
+        self.assertTrue(ui._look_now(True, True, 0.0))     # ahead of the camera: it costs nothing
+        self.assertFalse(ui._look_now(True, False, ui.DETECT_EVERY_S / 2))
+        self.assertTrue(ui._look_now(True, False, ui.DETECT_EVERY_S))
+        self.assertTrue(ui._look_now(True, False, 1.0))    # 1 fps: every frame
+
+    def _face(self, x, **more):
+        from insightface.app.common import Face
+        kps = np.float32([[x, 50], [x + 40, 50], [x + 20, 70], [x + 5, 90], [x + 35, 90]])
+        return Face(bbox=np.float32([x - 20, 20, x + 60, 110]), kps=kps, det_score=0.9, **more)
+
+    def test_a_moving_face_is_carried_on(self):
+        before, face = self._face(100), self._face(110, landmark_2d_106=np.zeros((106, 2), np.float32))
+        carried = ui._carried_on(face, (before.kps, 1.00), 1.04, 1.06)  # 10 px in 40 ms, 20 ms on
+        np.testing.assert_allclose(carried.kps, self._face(115).kps, atol=1e-4)
+        np.testing.assert_allclose(carried.bbox, face.bbox + [5, 0, 5, 0], atol=1e-4)
+        np.testing.assert_allclose(carried.landmark_2d_106, np.full((106, 2), [5, 0]), atol=1e-4)
+        np.testing.assert_array_equal(face.kps, self._face(110).kps)  # the detection itself is untouched
+
+    def test_a_face_is_not_carried_on_a_guess(self):
+        before, face = self._face(100), self._face(110)
+        self.assertIs(ui._carried_on(face, None, 1.04, 1.06), face)                  # first look
+        self.assertIs(ui._carried_on(face, (None, 1.0), 1.04, 1.06), face)           # nothing before it
+        self.assertIs(ui._carried_on(face, (before.kps, 0.5), 1.04, 1.06), face)     # the look before is old
+        self.assertIs(ui._carried_on(face, (before.kps, 1.0), 1.04, 1.5), face)      # too far ahead
+        self.assertIs(ui._carried_on(face, (self._face(300).kps, 1.0), 1.04, 1.06), face)  # another face
+        self.assertEqual(ui._carried_on("A", ("B", 1.0), 1.04, 1.06), "A")           # not a detection
+
+    def test_frames_come_with_their_camera_time(self):
+        class Camera:
+            reads = iter([(True, _frame())])
+
+            def read(self):
+                return next(self.reads, (False, None))
+
+        capture_q, stop = queue.Queue(maxsize=1), threading.Event()
+        before = time.perf_counter()  # the clock that is fine-grained on every Windows Python
+        with patch.object(ui, "CAMERA_SILENCE_S", 0.05), patch.object(ui, "update_status", lambda *_: None):
+            worker = ui._CaptureWorker(Camera(), capture_q, stop)
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+        frame, shot_at = capture_q.get_nowait()
+        self.assertEqual(frame.shape, _frame().shape)
+        self.assertTrue(before <= shot_at <= time.perf_counter())
+
+    def test_live_looks_by_camera_time_and_carries_the_face_between_looks(self):
+        # The rules above as the worker applies them. With the look frozen at
+        # the first find, or the face never carried, every other test passed.
+        found = iter([self._face(100), self._face(110)])
+        ages, drawn_at = [], []
+
+        def look_now(_have_face, _ahead, age):
+            ages.append(round(age, 3))
+            return len(ages) <= 2
+
+        class _Swapper:
+            NAME = "DLC.FACE-SWAPPER"
+
+            @staticmethod
+            def swap_face(_source, target, frame):
+                drawn_at.append(float(target.kps[0][0]))
+                return frame
+
+            @staticmethod
+            def apply_post_processing(frame, _bboxes):
+                return frame
+
+        capture_q, processed_q, stop = queue.Queue(maxsize=1), queue.Queue(maxsize=2), threading.Event()
+        with patch.multiple(modules.globals, map_faces=False, many_faces=False, mouth_mask=False,
+                            source_path="A", source_paths=[], live_async_swap=False,
+                            occlusion_mask=False, virtual_camera=False), \
+             patch.object(ui, "get_source_face", lambda *_: object()), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
+             patch.object(ui, "detect_one_face_fast", lambda *_: next(found)), \
+             patch.object(ui, "_look_now", look_now), \
+             patch.object(ui, "update_status", lambda *_: None):
+            worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)
+            worker.start()
+            try:
+                for shot_at in (10.00, 10.04, 10.06):  # camera times, as _CaptureWorker stamps them
+                    capture_q.put((_frame(), shot_at), timeout=5)
+                    processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+        self.assertEqual(ages[1:], [0.04, 0.02])  # since the last look, by the camera's clock
+        np.testing.assert_allclose(drawn_at, [100, 110, 115], atol=1e-3)  # 10 px in 40 ms, 20 ms on
+
+    def _modes(self, setting, slow_model):
+        """How each of 6 frames was swapped: "sync" or "async"."""
+        from modules.processors.frame import face_swapper
+        how = []
+
+        class _Async:
+            def swap(self, _source, _target, frame):
+                how.append("async")
+                return frame
+
+            def clear(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _Swapper:
+            NAME = "DLC.FACE-SWAPPER"
+            AsyncLiveSwapper = _Async
+
+            @staticmethod
+            def swap_face(_source, _target, frame):
+                how.append("sync")
+                return frame
+
+            @staticmethod
+            def apply_post_processing(frame, _bboxes):
+                return frame
+
+        capture_q, processed_q, stop = queue.Queue(maxsize=1), queue.Queue(maxsize=2), threading.Event()
+        with patch.multiple(modules.globals, map_faces=False, many_faces=False, mouth_mask=False,
+                            source_path="A", source_paths=[], live_async_swap=setting,
+                            occlusion_mask=False, virtual_camera=False), \
+             patch.object(face_swapper, "live_needs_smooth", lambda: slow_model), \
+             patch.object(ui, "get_source_face", lambda *_: object()), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
+             patch.object(ui, "detect_one_face_fast", lambda *_: object()), \
+             patch.object(ui, "update_status", lambda *_: None):
+            worker = ui._ProcessingWorker(capture_q, processed_q, stop, 30.0)
+            worker.start()
+            try:
+                for _ in range(6):
+                    capture_q.put(_frame(), timeout=5)
+                    processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+        return how
+
+    def test_smooth_mode_follows_the_setting_and_on_automatic_the_model_s_speed(self):
+        self.assertEqual(self._modes("auto", slow_model=True), ["async"] * 6)   # from the first frame
+        self.assertEqual(self._modes("auto", slow_model=False), ["sync"] * 6)   # every frame its own swap
+        self.assertEqual(self._modes(False, slow_model=True), ["sync"] * 6)     # Off: never, however slow
+        self.assertEqual(self._modes(True, slow_model=False), ["async"] * 6)    # Always on
+
+    def test_the_preview_is_drawn_in_the_screen_s_own_pixels(self):
+        # Sized in points, a Retina or 150%-scaled screen showed the picture
+        # stretched to twice the pixels: a soft preview of a sharp output.
+        with patch.object(ui, "VideoCapturer", _StubCapture), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: []), \
+             patch.object(ui, "detect_one_face_fast", lambda *_: None), \
+             patch.object(ui, "detect_many_faces_fast", lambda *_: None):
+            window = ui.WebcamPreviewWindow(0)
+            self.addCleanup(window.deleteLater)
+            try:
+                window._timer.stop()
+                window.resize(320, 180)
+                window._processed_queue.queue.clear()
+                window._processed_queue.put(np.zeros((720, 1280, 3), np.uint8))
+                drawn, pixmap, label = [], Mock(), Mock()
+                with patch.object(window, "devicePixelRatioF", lambda: 2.0), \
+                     patch.object(window, "_image_label", label), \
+                     patch.object(ui, "_bgr_to_qpixmap", lambda image: drawn.append(image.shape[:2]) or pixmap):
+                    window._tick()
+                self.assertEqual(drawn, [(360, 640)])  # 320 x 180 points, 2 pixels to the point
+                pixmap.setDevicePixelRatio.assert_called_once_with(2.0)
+                label.setPixmap.assert_called_once_with(pixmap)
+            finally:
+                window.close()
 
 
 if __name__ == "__main__":

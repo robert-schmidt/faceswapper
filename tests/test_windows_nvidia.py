@@ -106,8 +106,21 @@ class LiveClickWhileLiveTest(unittest.TestCase):
              patch.object(ui, "_open_webcam_preview", opened.append):
             main._on_live()
         self.assertEqual(opened, [0])
-        self.assertEqual(said[-1], notes["swap"] + " | " + notes["mask"])
+        # In its own line: the status line is overwritten at once ("Virtual camera on").
+        self.assertEqual(main._hardware_label.text(), "This computer: " + notes["swap"] + " | " + notes["mask"])
+        self.assertIn("webcam is on", said[-1])
         main.deleteLater()
+
+    def test_a_swap_on_the_processor_is_said_in_the_window(self):
+        # "CUDA did not start" went to the console only: a tester on the
+        # processor saw 5 frames a second and nothing that said why.
+        import modules.ui as ui
+        from modules.processors.frame import face_swapper
+        notes = {"swap": "Face swap model: inswapper_128 on CPUExecutionProvider."}
+        with patch.object(face_swapper, "STATUS_NOTES", notes):
+            self.assertIn("No graphics card is in use", ui.hardware_line())
+        with patch.object(face_swapper, "STATUS_NOTES", {}):
+            self.assertEqual(ui.hardware_line(), "")  # nothing loaded yet: nothing claimed
 
 
 
@@ -150,7 +163,7 @@ class FaceDetectionModelsTest(unittest.TestCase):
              patch.object(ui, "update_status", said.append), \
              patch.object(ui, "_open_webcam_preview", side_effect=AssertionError("opened anyway")):
             main._on_live()
-        self.assertEqual(said[-1], "Live could not start: no models")
+        self.assertEqual(said[-1], "The webcam could not start: no models")
         main.deleteLater()
 
 
@@ -634,6 +647,7 @@ class SwapModelMenuTest(unittest.TestCase):
             swapper = face_swapper.AsyncLiveSwapper()  # its thread asks for the (patched) model at start
             swapper._result = (source, np.zeros((128, 128, 3), np.uint8))  # made by inswapper_128
             with patch.object(face_swapper, "_put_latest"), \
+                 patch.object(swapper, "FIRST_RESULT_WAIT_S", 0), \
                  patch.object(face_swapper, "paste_swapped_face", side_effect=AssertionError("pasted")):
                 self.assertIs(swapper.swap(source, target, frame), frame)
             swapper.close()

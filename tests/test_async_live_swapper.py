@@ -98,6 +98,10 @@ class AsyncLiveSwapperTest(unittest.TestCase):
             patcher = patch.object(face_swapper, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # These tests are about frames after the first: no wait for a first result.
+        patcher = patch.object(face_swapper.AsyncLiveSwapper, "FIRST_RESULT_WAIT_S", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         self.swapper = face_swapper.AsyncLiveSwapper()
         self.addCleanup(self.swapper.close)
@@ -105,6 +109,30 @@ class AsyncLiveSwapperTest(unittest.TestCase):
 
     def _swap(self, value, source):
         return self.swapper.swap(source, self.target, _frame(value))
+
+    def test_the_first_frame_waits_for_the_model_rather_than_show_the_real_face(self):
+        # Passed through, the real face was on screen for one model pass each
+        # time Live started, the face came back or the photo changed.
+        source = _source()
+        self.model.session.gate.clear()
+        threading.Timer(0.2, self.model.session.gate.set).start()
+        with patch.object(face_swapper.AsyncLiveSwapper, "FIRST_RESULT_WAIT_S", 5.0):
+            self._swap(10, source)
+            self.assertEqual([value for value, _M in self.pasted], [10])  # swapped, from its own crop
+            # ...and with a result to paste, no frame waits again.
+            self.model.session.gate.clear()
+            started = time.perf_counter()
+            self._swap(20, source)
+            self.assertLess(time.perf_counter() - started, 0.5)
+            self.assertEqual([value for value, _M in self.pasted], [10, 10])
+            # A model that fails is not waited for twice as long: the frame goes on, unswapped.
+            self.swapper.clear()
+            self.model.session.fail = True
+            self.model.session.gate.set()
+            started = time.perf_counter()
+            self._swap(30, source)
+            self.assertLess(time.perf_counter() - started, 2.0)
+            self.assertEqual(len(self.pasted), 2)
 
     def test_pastes_latest_result_with_current_alignment(self):
         source = _source()
@@ -186,6 +214,20 @@ class AsyncLiveSwapperTest(unittest.TestCase):
         self._swap(20, source)
 
         self.assertEqual(self.pasted, [])
+
+    def test_a_frame_that_waited_for_the_model_is_not_another_person(self):
+        # On a slow computer the frame after a wait is most of a second newer and
+        # a head has moved further than two eye distances. Counted as someone
+        # else, every frame cleared the result and waited a whole pass again.
+        source = _source()
+        self._swap(10, source)
+        self.assertTrue(_wait_for(lambda: self.swapper._result is not None))
+
+        self.swapper._last_eyes_at -= 1.0  # the frame before was a second ago
+        self.target.kps = KPS + [0, 150]
+        self._swap(20, source)
+
+        self.assertEqual([value for value, _M in self.pasted], [10])  # the result it has, at the new place
 
     def test_result_is_not_pasted_on_a_face_of_another_size(self):
         source = _source()
