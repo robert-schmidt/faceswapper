@@ -223,11 +223,20 @@ class SourcePhotosTest(unittest.TestCase):
         self.addCleanup(face_analyser._source_face.cache_clear)
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
+        self.bared = []  # the photos whose face had its identity read again (BareForeheadTest: how)
+        self.bare_as = {}  # photo -> the identity that reading gives, where a test says so
+        bare = patch.object(face_analyser, "bare_forehead", self.bare)
+        bare.start()
+        self.addCleanup(bare.stop)
         self.paths = []
         for name in ("front.jpg", "left.jpg", "stranger.jpg"):
             path = os.path.join(self.folder.name, name)
             open(path, "wb").close()
             self.paths.append(path)
+
+    def bare(self, frame, face):
+        self.bared.append(frame)
+        return self.face(*self.bare_as[frame]) if frame in self.bare_as else face
 
     def face(self, *direction):
         embedding = np.zeros(512, dtype=np.float32)
@@ -250,6 +259,20 @@ class SourcePhotosTest(unittest.TestCase):
         face, said = self.source_face([])
         np.testing.assert_allclose(face.normed_embedding[:2], [1.0, 0.0], atol=1e-6)
         self.assertEqual(said, [])
+        self.assertEqual(self.bared, ["front.jpg"])
+
+    def test_every_photo_that_counts_has_its_identity_read_without_the_forehead(self):
+        self.source_face(self.paths)
+        self.assertEqual(self.bared, ["front.jpg", "left.jpg"])  # not the stranger's: left out
+
+    def test_the_identity_read_without_the_forehead_is_the_one_used(self):
+        self.bare_as = {"front.jpg": (0.8, 0.6), "left.jpg": (0.0, 1.0)}
+        face, _ = self.source_face([])
+        np.testing.assert_allclose(face.normed_embedding[:2], [0.8, 0.6], atol=1e-6)
+        face_analyser._source_face.cache_clear()
+        face, _ = self.source_face(self.paths)
+        expected = np.float32([0.4, 0.8]) / np.linalg.norm([0.4, 0.8])  # the two as read without the forehead
+        np.testing.assert_allclose(face.normed_embedding[:2], expected, atol=1e-6)
 
     def test_photos_of_the_person_are_averaged_and_others_left_out(self):
         face, said = self.source_face(self.paths + [os.path.join(self.folder.name, "lfet.jpg")])
@@ -283,6 +306,61 @@ class SourcePhotosTest(unittest.TestCase):
     def test_a_missing_photo(self):
         face, _ = self.source_face([], main=os.path.join(self.folder.name, "gone.jpg"))
         self.assertIsNone(face)
+
+
+class BareForeheadTest(unittest.TestCase):
+    """The identity of a source photo is read with the forehead made one skin
+    colour: the swap models copied a fringe onto bare foreheads."""
+
+    KPS = np.float32(face_align.arcface_dst * 2 + [10, 6])  # a face twice the crop's size, off the photo's corner
+
+    def bare(self, photo, recogniser):
+        face = Face(bbox=np.zeros(4), kps=self.KPS.copy(), embedding=np.zeros(512, np.float32))
+        with patch.object(face_analyser, "get_face_analyser", lambda: SimpleNamespace(models=recogniser)):
+            return face, face_analyser.bare_forehead(photo, face)
+
+    def test_hair_over_the_forehead_is_gone_and_the_face_below_is_untouched(self):
+        skin = np.uint8([150, 170, 200])
+        photo = np.full((244, 244, 3), skin)
+        photo[:66] = (20, 30, 40)              # a fringe down to the middle of the forehead (row 30 of the crop)
+        photo[102:118, 70:110] = (10, 10, 10)  # an eye
+        aligned = face_align.norm_crop(photo, self.KPS, 112)
+        self.assertLess(int(aligned[:26].max()), 60)        # the fringe is in the crop the identity was read from
+        self.assertLess(int(aligned[50:54, 34:46].max()), 40)  # and the eye where the template has it
+        seen = []
+
+        class Recogniser:
+            def get_feat(self, crop):
+                seen.append(crop.copy())
+                return np.full((1, 512), 3.0, np.float32)
+
+        face, bare = self.bare(photo, {"recognition": Recogniser()})
+        self.assertLessEqual(int(np.abs(seen[0][:26].astype(int) - skin).max()), 3)  # skin where the fringe was
+        np.testing.assert_array_equal(seen[0][46:], aligned[46:])                    # eyebrows down: as in the photo
+        self.assertEqual(seen[0].dtype, np.uint8)                                    # what the recognition model takes
+        np.testing.assert_array_equal(bare.embedding, np.full(512, 3.0, np.float32))
+        self.assertEqual(float(np.abs(face.embedding).max()), 0.0)                   # the face handed in is not changed
+        np.testing.assert_array_equal(bare.kps, face.kps)
+
+    def test_without_a_recognition_model_the_face_is_left_as_it_is(self):
+        face, bare = self.bare(np.zeros((244, 244, 3), np.uint8), {})
+        self.assertIs(bare, face)
+
+    def test_the_face_mapper_reads_its_source_photos_the_same_way_and_targets_as_they_are(self):
+        import modules.ui as ui
+        read, marked = Face(bbox=np.float32([0, 0, 4, 4])), Face(bbox=np.float32([0, 0, 4, 4]))
+        with patch.object(ui.QFileDialog, "getOpenFileName", lambda *_a, **_k: ("photo.jpg", "")), \
+             patch.object(ui, "imread_unicode", lambda _p: np.zeros((8, 8, 3), np.uint8)), \
+             patch.object(ui, "get_one_face", lambda _img: read), \
+             patch.object(ui, "bare_forehead", lambda _img, face: marked):
+            for dialog, pick in ((ui.MapperDialog, lambda d: ui.MapperDialog._select_source(d, 0)),
+                                 (ui.LiveMapperDialog, lambda d: ui.LiveMapperDialog._select_face(d, 0, "source"))):
+                window = SimpleNamespace(_map=[{}], set_status=lambda _t: None, _rebuild=lambda: None)
+                pick(window)
+                self.assertIs(window._map[0]["source"]["face"], marked, dialog.__name__)
+            window = SimpleNamespace(_map=[{}], set_status=lambda _t: None, _rebuild=lambda: None)
+            ui.LiveMapperDialog._select_face(window, 0, "target")
+            self.assertIs(window._map[0]["target"]["face"], read)  # matched by its identity as read
 
 
 if __name__ == "__main__":

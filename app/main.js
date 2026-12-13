@@ -206,7 +206,8 @@ function startEngine() {
     // INSIGHTFACE_ROOT: in a built app its models go into the app's folder too, not into ~/.insightface (modules/model_downloader.py)
     env: env({ QT_QPA_PLATFORM: 'offscreen', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', OPENCV_AVFOUNDATION_SKIP_AUTH: '1',
       ...(DEV ? {} : { FACESWAPPER_INSIGHTFACE_ROOT: data('insightface') }) }) });
-  const mine = engine = { child, door: null, lines: [], ended: null, asked: false };
+  // fetching: this start downloads a model (what the window says while it waits): the swap model is missing, or the engine says so below
+  const mine = engine = { child, door: null, lines: [], ended: null, asked: false, fetching: !['inswapper_128.onnx', 'inswapper_128_fp16.onnx'].some((f) => fs.existsSync(code('models', f))) };  // either one will do (face_swapper.pre_check)
   const hear = () => {  // each stream its own unfinished line: a progress line of one must never swallow the door of the other
     let part = '';
     return (b) => {
@@ -218,6 +219,7 @@ function startEngine() {
         if (!line.trim() || line.includes('ENGINE http://')) continue;
         if (/^This plugin does not support|^qt\.qpa\./.test(line)) continue;  // Qt remarking that it has no screen
         mine.lines.push(line);
+        if (/\bDownloading |downloading\.\.\./.test(line)) mine.fetching = true;  // modules/model_downloader.py: any model that turned out to be missing
         if (mine.lines.length > 200) mine.lines.shift();
       }
     };
@@ -313,7 +315,7 @@ const handlers = {
       app: app.getVersion(), mac: MAC, win: WIN, about: ABOUT, update, working, data: data(),
       setup: { ready: !!python(), plan: plan().map((step) => step.say), size: sizes(), nvidia: nvidia(),
         ffmpeg: !!which('ffmpeg'), obs: obs(), fixes: Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v ? words(v) : null])) },
-      engine: engine && { on: !engine.ended, ended: engine.ended, lines: engine.lines.slice(-6) },
+      engine: engine && { on: !engine.ended, ended: engine.ended, fetching: !!engine.fetching, lines: engine.lines.slice(-6) },
       s,
     };
   },

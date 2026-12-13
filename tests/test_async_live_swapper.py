@@ -110,6 +110,51 @@ class AsyncLiveSwapperTest(unittest.TestCase):
     def _swap(self, value, source):
         return self.swapper.swap(source, self.target, _frame(value))
 
+    def test_with_the_mask_on_a_covered_face_goes_to_the_model_completed_and_the_mask_is_made_once(self):
+        placed = KPS + np.float32([6, 0])
+        completed = np.full((128, 128, 3), 77, dtype=np.uint8)
+        mask = np.full((128, 128), 255, dtype=np.uint8)
+        pasted, masked, uncovered = [], [], []
+        face_swapper.LIVE_THREAD.on = True                          # Smooth mode swaps on Live's thread: Live's faces
+        self.addCleanup(vars(face_swapper.LIVE_THREAD).clear)
+
+        def paste(frame, bgr_fake, M, _target_face, occlusion):
+            pasted.append((int(bgr_fake[64, 64, 0]), M, occlusion))
+            return "swapped"
+
+        def uncover(_frame, _kps, _size, live):
+            uncovered.append(live)
+            return placed, completed
+
+        def mask_noting(_frame, M, _size, kps, live):
+            uncovered.append(live)
+            masked.append((M, kps))
+            if mask is None:
+                raise RuntimeError("the mask model failed")
+            return mask
+
+        with patch.object(modules.globals, "occlusion_mask", True), \
+             patch.object(face_swapper, "_OCCLUDERS", [object()]), \
+             patch.object(face_swapper, "_uncover", uncover), \
+             patch.object(face_swapper, "_mask_noting", mask_noting), \
+             patch.object(face_swapper, "paste_swapped_face", paste), \
+             patch.object(face_swapper.AsyncLiveSwapper, "FIRST_RESULT_WAIT_S", 5.0):
+            self.assertEqual(self._swap(10, _source()), "swapped")
+            self.assertEqual(self.model.session.inputs, [77])       # the completed face, not the frame's own crop
+            value, M, occlusion = pasted[0]
+            self.assertEqual(value, 77)
+            np.testing.assert_array_equal(M, face_align.estimate_norm(placed, 128))  # pasted where the points were placed
+            self.assertIs(occlusion[0], M)                          # with the mask made for that place,
+            self.assertIs(occlusion[1].result(), mask)              # made once, here: the paste makes none
+            self.assertEqual(len(masked), 1)
+            self.assertEqual(uncovered, [True, True])               # remembered and read as Live's
+            np.testing.assert_array_equal(masked[0][0], M)
+            np.testing.assert_array_equal(masked[0][1], placed)
+            mask = None                                             # a failing mask: the frame as the camera has it
+            frame = _frame(20)
+            self.assertIs(self.swapper.swap(_source(), self.target, frame), frame)
+            self.assertEqual(len(pasted), 1)
+
     def test_the_first_frame_waits_for_the_model_rather_than_show_the_real_face(self):
         # Passed through, the real face was on screen for one model pass each
         # time Live started, the face came back or the photo changed.

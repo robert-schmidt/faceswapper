@@ -115,7 +115,8 @@ function drawStage() {
   if (live) return;
   const lines = a.engine?.lines || [];
   const idle = S.phase === 'setup' ? ['faceswapper needs a one-time setup', 'It installs Python and its packages by itself, into its own folder.', '<button class="primary" data-view="setup">Open Setup</button>']
-    : S.phase === 'loading' ? ['<span class="busy"></span>Getting ready', 'The models are loading, which takes up to a minute. The very first time they are downloaded first: about 1 GB.', `<pre>${esc(lines.at(-1) || '')}</pre>`]
+    : S.phase === 'loading' ? ['<span class="busy"></span>Getting ready', a.engine?.fetching ? 'Downloading models that are not on this computer yet (up to about 1 GB on a first start), then loading them.'
+      : 'Loading the models, as at every start. Nothing is being downloaded.', `<pre>${esc(lines.at(-1) || '')}</pre>`]
     : S.phase === 'stopped' ? ['The engine is not running', a.engine ? `It ${esc(a.engine.ended)}. The last it said:` : 'It has not been started.',
       `<pre>${esc(lines.join('\n'))}</pre><button class="primary" data-act="restart">Start it again</button>`]
     : s.busy ? ['<span class="busy"></span>Swapping the file', 'The webcam can start again when the file is saved.', '']

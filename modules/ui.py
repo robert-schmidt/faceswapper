@@ -63,6 +63,7 @@ import modules.metadata
 from modules.capturer import get_video_frame, get_video_frame_total
 from modules.face_analyser import (
     add_blank_map,
+    bare_forehead,
     detect_many_faces_fast,
     detect_one_face_fast,
     ensure_landmarks,
@@ -1805,6 +1806,8 @@ class PreviewWindow(QWidget):
         source_face = get_source_face(modules.globals.source_path)
         from modules.processors.frame.core import get_frame_processors_modules as _gfpm
         for fp in _gfpm(modules.globals.frame_processors):
+            if hasattr(fp, "forget_faces"):
+                fp.forget_faces()  # the slider jumps: the frame shown before is not the one before this
             temp_frame = fp.process_frame(source_face, temp_frame)
         # Fit to current widget size while preserving aspect ratio.
         h, w = temp_frame.shape[:2]
@@ -1915,9 +1918,12 @@ class _ProcessingWorker(QThread):
         self._fps = camera_fps
 
     def run(self) -> None:
-        from modules.processors.frame.face_swapper import LIVE_THREAD, occlusion_mask_ready
+        from modules.processors.frame.face_swapper import LIVE_THREAD, forget_faces, occlusion_mask_ready
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
-        LIVE_THREAD.on = True  # swaps on this thread keep to Live's frame budget (face_swapper._boost)
+        # Swaps on this thread keep to Live's frame budget (face_swapper._boost)
+        # and remember Live's faces apart from a file's (face_swapper._live).
+        LIVE_THREAD.on = True
+        forget_faces(live=True)  # whoever the last session showed is not who sits here now
         async_swapper = None
         face_lost_at = None
         face_seen_at = 0.0
@@ -2485,7 +2491,7 @@ class MapperDialog(QDialog):
         x_min, y_min, x_max, y_max = face["bbox"]
         self._map[row]["source"] = {
             "cv2": cv2_img[int(y_min):int(y_max), int(x_min):int(x_max)],
-            "face": face,
+            "face": bare_forehead(cv2_img, face),
         }
         self._rebuild()
 
@@ -2590,7 +2596,7 @@ class LiveMapperDialog(QDialog):
         x_min, y_min, x_max, y_max = face["bbox"]
         self._map[row][kind] = {
             "cv2": cv2_img[int(y_min):int(y_max), int(x_min):int(x_max)],
-            "face": face,
+            "face": bare_forehead(cv2_img, face) if kind == "source" else face,  # a target is matched by its identity as read
         }
         self._rebuild()
 

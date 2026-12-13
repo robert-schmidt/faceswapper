@@ -21,10 +21,12 @@ from modules.utilities import (
 from modules.cluster_analysis import find_closest_centroid
 from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted, gpu_resize
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
+import glob
 import hashlib
 import os
+import shutil
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import sys
 import time
 
@@ -813,7 +815,27 @@ def _load_occluder(name: str) -> Any:
     model_path = optimize_for_coreml(
         model_path, input_shape=(1, OCCLUDER_SIZE, OCCLUDER_SIZE, 3)
     )
-    return onnxruntime.InferenceSession(model_path, providers=build_provider_config())
+    providers = build_provider_config()
+    # CoreML compiles a model at every start: 7 s for this one on an M2 Max,
+    # 1.3 s from this folder (180 MB). ONNX Runtime finds a kept model by the
+    # path of the file alone, so the folder is named after the file's size and
+    # time and the ONNX Runtime version as well, and an older one is removed.
+    # ponytail: the swap model is not kept (1 GB for 2 s), nor the face finder's.
+    kept = os.path.join(models_dir, "coreml-cache")
+    stat = os.stat(model_path)
+    mine = os.path.join(kept, f"{name}-{stat.st_size:x}-{stat.st_mtime_ns:x}-{onnxruntime.__version__}")
+    cached = [(p[0], {**p[1], "ModelCacheDirectory": mine}) if isinstance(p, tuple) and p[0] == "CoreMLExecutionProvider" else p
+              for p in providers]
+    if cached == providers:  # no CoreML here
+        return onnxruntime.InferenceSession(model_path, providers=providers)
+    for old in glob.glob(os.path.join(glob.escape(kept), f"{name}-*")):
+        if old != mine:
+            shutil.rmtree(old, ignore_errors=True)
+    try:
+        return onnxruntime.InferenceSession(model_path, providers=cached)
+    except Exception:  # a folder cut off half-written, a full disk: compiled afresh as before
+        shutil.rmtree(mine, ignore_errors=True)
+        return onnxruntime.InferenceSession(model_path, providers=providers)
 
 
 def _occluder_pass_ms(session: Any) -> float:
@@ -937,6 +959,272 @@ def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarr
     if size != 128:
         alpha = cv2.resize(alpha, (size, size), interpolation=cv2.INTER_LINEAR)
     return alpha
+
+
+# --- A hand in front of the face ---
+# With a hand over part of the face the swap model draws the part still visible
+# weakly: washed out and close to the person's own face, the more so the more
+# is covered. The mask is not at fault there (it lets through 80 to 93% of the
+# visible face): the model's own output for the visible part, before any paste,
+# differs from its output for the uncovered face by 5 grey levels with a hand
+# at the chin and by 15 to 22 with one up to the eyes (4 stock faces). The face
+# finder also guesses the key points under the hand, a quarter of the distance
+# between the eyes off with one eye covered, so the face is drawn out of place.
+# Each face is therefore remembered as it last looked uncovered. While
+# something covers it, the covered key points are put where that face had
+# them, placed by the ones still visible, and the covered part of the swap
+# model's input is taken from the remembered picture: the model is given a
+# whole face. Only its input changes; what is in front of the face stays the
+# camera's own picture, as before. What is covered is read from the mask of the
+# frame before, carried to where the face is now, so the mask still runs beside
+# the swap and no frame costs a second pass; the paste uses the frame's own.
+# Measured in the finished picture, with a real hand laid over stock faces (16
+# pictures: 8 moments of a clip, two source faces; the face remembered 0.4 s
+# earlier) against the swap of the uncovered face with the hand on top: error
+# on the visible face 5.5 -> 3.6 grey levels with the hand over the mouth, 7.5
+# -> 3.0 over nose and mouth, 8.0 -> 3.6 up to the eyes, better in 16 of 16
+# each; ArcFace closeness to that right picture 0.955 -> 0.973 and 0.886 ->
+# 0.986. Key points under the hand: 10.8% -> 5.3% of the eye distance off (20
+# covered faces). Live (tests/live_replay.py --case cover --cover-picture):
+# drawn 6.1 -> 4.3 to 4.6 px from the true place, worst 5% 23 -> 12, pictures per
+# second unchanged, the largest 5% of jumps between frames 3.6 -> 3.8 to 4.7 px;
+# with the grey card 5.2 to 5.3 -> 5.0 to 5.2 px, those jumps 7.1 to 8.7 -> 9.5
+# to 11.8. ArcFace likeness to the source photo is no measure here: the right
+# picture itself scores 0.27 with one eye covered, a misplaced one 0.35.
+# ponytail: a cut in a film from a covered face to another face in the same
+# place gets one frame completed from the wrong face, and a person who takes
+# another's place within WHOLE_KEEP_S and covers their mouth in the next few
+# seconds is completed from the first; a single image, a face never seen
+# uncovered and a cover over no key point are drawn as before. When one face
+# is swapped twice in a frame (two mapped people both closest to it) the
+# remembered picture is the swapped one. Two faces passing each other, or one
+# half behind another from the start (the face finder then mostly reports
+# one): the face in front can be completed for a frame from the other's
+# picture, and a face never seen whole behind a larger one writes into that
+# one's place (a frame number from swap_face would tell them apart, if it
+# shows). In a file, WHOLE_KEEP_S and the fading of what a face showed at its
+# best count the time the computer takes, not the film's: on a slow computer a
+# face is forgotten after fewer frames (film time, the frame's number over the
+# frame rate, if that ever shows).
+# A face is covered when a key point is (no face showing around it) and the
+# middle of the face (_face_middle) shows this much less than the remembered
+# view did. Both, because either alone also happens with nothing in front of
+# the face: a turned head, other light or a hand at the chin show less of the
+# middle with every key point in the open (a tester's uncovered face read 0.89
+# to 0.97 from frame to frame), and one key point can sit at the face's edge.
+COVER_MISSING = 0.08
+# How much less a view with every key point in the open may show and still
+# replace the remembered one (a fresher picture of about as much). What the
+# face showed at its best comes down by COVER_MISSING in WHOLE_KEEP_S of such
+# views, so a face that reads lower for good (turned, in other light, another
+# person in the same place) becomes the remembered one in a few seconds; with
+# a key point covered it does not come down, however long the hand stays.
+WHOLE_SLACK = 0.02
+# A face seen for the first time is remembered from this share up.
+WHOLE_FIRST = 0.8
+# A remembered face not seen for this long is forgotten: someone else may sit there.
+WHOLE_KEEP_S = 3.0
+# How far a key point is in the open, and so the face finder's own: not at all
+# where no more than the first share of the mask shows within SEEN_AROUND pixels
+# of it (of the 128-px aligned face; the eyes are 35 apart), fully from the
+# second share up.
+# In between it is part the finder's, part the remembered face's: switched at
+# one value, the face jumped as a hand's edge passed over a point. Cut at 0.65,
+# 5x5 to 9x9 px gave the same result on 20 covered faces.
+SEEN_AROUND = 3
+SEEN_SHARES = (0.5, 0.8)
+# How strongly the face is taken to be turned and sized as it last was with
+# two key points in the open, against what the visible key points say: with
+# one point showing they say nothing, with two or more nearly everything.
+TURN_KEPT = 0.05
+# A head turned far aside hides its far eye and its nose behind its own
+# outline, which reads as covered too: from about 50 degrees, on a head
+# modelled as a cylinder. So a face turned this far is not taken for covered:
+# the nose's place between the eyes, off the middle, in eye distances (0
+# facing the camera, 0.31 at 35 degrees, 0.45 at 45 on that model).
+# With the eyes and the nose in the open, where they are is the face finder's
+# and true. With one of them covered it is the finder's guess (until the face
+# counts as covered) or placed (after), and a guess can land far to one side.
+# So the head also has to have been on its way this far when its eyes and
+# nose were last in the open: where the nose was then, moved on GOING frames
+# at the pace of the frame before (at 7 pictures a second a quick turn goes
+# from 35 degrees to past 50 in one frame; 1 or 2 frames let through turns of
+# 240 degrees a second there, on the head model). A head that stood still
+# facing the camera and is past 50 degrees one frame later is taken for covered.
+ASIDE = 0.35
+GOING = 3
+# A remembered view serves the face turned about as it is in it. With the nose
+# this much further to one side than there (about 12 degrees), a view with
+# every key point in the open replaces the remembered one at once, however
+# much of the face it shows; and nothing is completed from a view the face has
+# turned away from since (by its eyes and nose when last in the open): less of
+# it shows because it has turned, and its key points would be put where they
+# were facing the other way (15 px off at 25 degrees, eyes 70 apart, on the
+# head model). That view stays when something small covers a key point for
+# good, a microphone at a corner of the mouth.
+TURNED = 0.1
+# ponytail: plain lists searched in full (a handful of faces at most). After a
+# lasting cover of a key point (a scarf put on) the older picture stays the
+# remembered one.
+# Live's faces (True) apart from those of files and previews (False): a file
+# can be saved, or a preview looked at, while Live runs, and its faces sit at
+# the same places of the picture as the camera's.
+# ponytail: a preview looked at while a file is saved shares the file's: the
+# save forgets its faces once, and a face covered just then is completed from
+# the previewed moment's (a third list for the preview, if that shows).
+_WHOLE: dict = {False: [], True: []}
+_WHOLE_LOCK = threading.Lock()
+# Off while a video's frames are swapped by several threads at once (the path
+# that writes every frame to disk): there is no frame before to go by.
+_IN_ORDER = True
+
+
+def _live() -> bool:
+    """Whether this thread is Live's (and its faces therefore Live's)."""
+    return bool(getattr(LIVE_THREAD, "on", False))
+
+
+def forget_faces(live: bool = False) -> None:
+    """Forget every remembered face of files and previews, or of Live: at the
+    start of a file, a preview or a live session, whose faces are not the
+    last one's."""
+    with _WHOLE_LOCK:
+        _WHOLE[live].clear()
+
+
+def _in_the_open(alpha: np.ndarray, at: np.ndarray) -> np.ndarray:
+    """How far each of the points ``at`` (x, y in the 128-px aligned face) has
+    the face showing around it in the mask ``alpha``: 0 to 1 (SEEN_SHARES)."""
+    r = SEEN_AROUND
+    shows = np.array([alpha[max(0, y - r):y + r + 1, max(0, x - r):x + r + 1].mean() / 255.0 if 0 <= x < 128 and 0 <= y < 128 else 0.0
+                      for x, y in np.rint(at).astype(int)])
+    return np.clip((shows - SEEN_SHARES[0]) / (SEEN_SHARES[1] - SEEN_SHARES[0]), 0.0, 1.0)
+
+
+def _remembered(kps: np.ndarray, now: float, live: bool) -> Optional[dict]:
+    """The remembered face these key points belong to: the nearest of those
+    whose eyes were within one eye distance of these and about as far apart.
+    Called with _WHOLE_LOCK held."""
+    faces = _WHOLE[live]
+    faces[:] = [w for w in faces if now - w["at"] < WHOLE_KEEP_S]
+    eyes, wide = kps[:2].mean(axis=0), float(np.linalg.norm(kps[1] - kps[0]))
+    away = lambda w: float(np.linalg.norm(w["eyes"] - eyes))  # noqa: E731
+    return min((w for w in faces if away(w) < w["wide"] and w["wide"] < 1.5 * wide and wide < 1.5 * w["wide"]),
+               key=away, default=None)
+
+
+def _aside(layout: np.ndarray) -> float:
+    """The nose's place between the eyes, off the middle, in eye distances:
+    which way and how far the head is turned (see ASIDE)."""
+    return float((layout[2, 0] - layout[0, 0]) / max(1e-6, layout[1, 0] - layout[0, 0])) - 0.5
+
+
+def _mask_noting(frame: Frame, M: np.ndarray, size: int, kps: np.ndarray, live: bool = False) -> Optional[np.ndarray]:
+    """occlusion_alpha for ``M``, the ``size``-px alignment of ``kps``, with the
+    memory of uncovered faces (Live's or the files') kept up to date: this
+    view replaces the remembered one if it shows about as much, and is the
+    mask the next frame reads what is covered from."""
+    alpha = occlusion_alpha(frame, M, size)
+    if alpha is None or not (live or _IN_ORDER):
+        return alpha
+    small = alpha if size == 128 else cv2.resize(alpha, (128, 128), interpolation=cv2.INTER_AREA)
+    middle = _face_middle()
+    shown = float((small * middle).sum() / (255.0 * middle.sum()))
+    M128 = M * (128.0 / size)
+    layout = kps @ M128[:, :2].T + M128[:, 2]
+    open_ = _in_the_open(small, layout)
+    in_the_open = bool(open_.min() >= 1.0)  # every key point
+    sure = bool(open_[:3].min() >= 1.0)  # the eyes and the nose: how far the head is turned is read, not guessed
+    aside = _aside(layout)
+    now = time.monotonic()
+    with _WHOLE_LOCK:
+        mine = _remembered(kps, now, live)
+        turned = mine is not None and abs(aside - _aside(mine["layout"])) > TURNED
+        if mine is not None and in_the_open:
+            mine["shown"] -= COVER_MISSING * (now - mine["at"]) / WHOLE_KEEP_S  # see WHOLE_SLACK
+        if in_the_open and (turned or shown >= (WHOLE_FIRST if mine is None else mine["shown"] - WHOLE_SLACK)):
+            if mine is None:
+                mine = {"shown": 0.0, "asides": (aside, aside)}
+                _WHOLE[live].append(mine)
+            # Replaced, never written into: a copy handed out (_uncover) stays whole.
+            mine.update(shown=shown if turned else max(shown, mine["shown"]), was=small, layout=layout,
+                        crop=cv2.warpAffine(frame, M128, (128, 128), borderMode=cv2.BORDER_REPLICATE))
+        if mine is not None:
+            if sure:
+                mine["asides"] = (aside, mine["asides"][0])
+            there, before = mine["asides"]
+            far = abs(aside) >= ASIDE and max(abs(there), abs(there + GOING * (there - before))) >= ASIDE
+            as_remembered = abs(there - _aside(mine["layout"])) <= TURNED  # see TURNED
+            mine.update(at=now, eyes=kps[:2].mean(axis=0), wide=float(np.linalg.norm(kps[1] - kps[0])),
+                        last=(M128, small), covered=(not in_the_open and as_remembered and not far
+                                                     and shown < mine["shown"] - COVER_MISSING))
+            if not mine["covered"]:
+                # How the face is turned and sized in the frame (a in _uncover),
+                # from frames whose key points are all the face finder's own.
+                back = cv2.invertAffineTransform(M128)
+                mine["turn"] = complex(back[0, 0], back[1, 0])
+    return alpha
+
+
+def _done(value: Any) -> Future:
+    done: Future = Future()
+    done.set_result(value)
+    return done
+
+
+def _uncover(frame: Frame, kps: np.ndarray, size: int, live: bool = False) -> tuple:
+    """``(key points, aligned crop)`` for swapping the face at ``kps`` at
+    ``size`` px when something covered it a frame ago: the covered key points
+    placed from the remembered face, the covered part of the crop taken from
+    it (see above). ``(kps, None)`` for a face that was not covered, or of
+    which no uncovered view is remembered: swap it as usual."""
+    if not (live or _IN_ORDER):
+        return kps, None
+    with _WHOLE_LOCK:
+        mine = _remembered(kps, time.monotonic(), live)
+        whole = dict(mine) if mine is not None and mine["covered"] else None
+    if whole is None:
+        return kps, None
+
+    def carried(M128: np.ndarray) -> np.ndarray:
+        # The mask of the frame before, moved from its alignment to this one.
+        there, mask = whole["last"]
+        move = np.vstack([M128, [0, 0, 1]]) @ np.linalg.inv(np.vstack([there, [0, 0, 1]]))
+        return cv2.warpAffine(mask, move[:2], (128, 128), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    M128 = face_align.estimate_norm(kps, 128)
+    alpha = carried(M128)
+    # A key point is the face finder's own where the face shows around it; one
+    # guessed under a hand often lands just beside the hand's edge.
+    own = _in_the_open(alpha, kps @ M128[:, :2].T + M128[:, 2])
+    if 0.0 < own.sum() and own.min() < 1.0:
+        # A similarity is w = a*z + b in complex numbers: from the remembered
+        # face's points (128-px aligned) to this frame's, each counted as far
+        # as it is the finder's own, with a held near what it last was (turn).
+        z = whole["layout"][:, 0] + 1j * whole["layout"][:, 1]
+        w = kps[:, 0] + 1j * kps[:, 1]
+        weight = np.sqrt(own)
+        keep = np.sqrt(TURN_KEPT * float((np.abs(z - z.mean()) ** 2).sum()))
+        (a, b), *_ = np.linalg.lstsq(np.vstack([np.stack([weight * z, weight], axis=1), [keep, 0]]),
+                                     np.append(weight * w, keep * whole["turn"]), rcond=None)
+        placed = a * z + b
+        # With less than one point in the open there is little to place by:
+        # the points then stay nearer the finder's (or the ones held for a lost face).
+        by = (1.0 - own[:, None]) * min(1.0, float(own.sum()))
+        kps = ((1.0 - by) * kps + by * np.stack([placed.real, placed.imag], axis=1)).astype(np.float32)
+        if np.sort(own)[-2] >= 1.0:
+            mine["turn"] = complex(a)  # two points in the open say how the face is turned and sized now
+        M128 = face_align.estimate_norm(kps, 128)
+        alpha = carried(M128)
+    aimg = cv2.warpAffine(frame, M128 * (size / 128.0), (size, size), borderValue=0.0)  # as norm_crop2
+    gone = cv2.multiply(whole["was"], 255 - alpha, scale=1.0 / 255.0)  # face then, covered now
+    crop = whole["crop"]
+    if size != 128:
+        gone = cv2.resize(gone, (size, size), interpolation=cv2.INTER_LINEAR)
+        crop = cv2.resize(crop, (size, size), interpolation=cv2.INTER_CUBIC)
+    gone = cv2.merge([gone, gone, gone])
+    aimg = cv2.add(cv2.multiply(aimg, 255 - gone, scale=1.0 / 255.0), cv2.multiply(crop, gone, scale=1.0 / 255.0))
+    return kps, aimg
 
 
 # CUDA graph swap session cache
@@ -1176,15 +1464,28 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
         directml = any("DmlExecutionProvider" in p for p in modules.globals.execution_providers)
         boost = _boost(face_swapper, target_face.kps)
         size = face_swapper.input_size[0] * boost
-        if (getattr(modules.globals, "occlusion_mask", False) and occlusion_mask_ready()
-                and set(modules.globals.execution_providers) <= _MASK_BESIDE_SWAP):
-            # Start the mask now, on the alignment the swap below uses, so it
-            # runs beside the swap model instead of after it.
-            aligned = face_align.estimate_norm(target_face.kps, size)
-            occlusion = (aligned, _OCCLUSION_POOL.submit(occlusion_alpha, frame, aligned, size))
+        kps = np.asarray(target_face.kps, dtype=np.float32)
+        aimg = None
+        mask_after = False
+        if getattr(modules.globals, "occlusion_mask", False) and occlusion_mask_ready():
+            # A face that something covered a frame ago: its key points placed
+            # and its crop completed from how it last looked uncovered.
+            live = _live()  # read here: the mask may run on another thread
+            kps, aimg = _uncover(frame, kps, size, live)
+            if set(modules.globals.execution_providers) <= _MASK_BESIDE_SWAP:
+                # Start the mask now, on the alignment the swap below uses, so it
+                # runs beside the swap model instead of after it.
+                aligned = face_align.estimate_norm(kps, size)
+                occlusion = (aligned, _OCCLUSION_POOL.submit(_mask_noting, frame, aligned, size, kps, live))
+            else:
+                mask_after = True
 
         # Use paste_back=False and our optimized paste-back
-        if boost > 1:
+        if aimg is not None:
+            M = face_align.estimate_norm(kps, size)
+            bgr_fake = (_swap_tiles(face_swapper, source_face, aimg, boost) if boost > 1
+                        else _swap_aligned_face(face_swapper, source_face, aimg))
+        elif boost > 1:
             aimg, M = face_align.norm_crop2(frame, target_face.kps, size)
             bgr_fake = _swap_tiles(face_swapper, source_face, aimg, boost)
         elif directml:
@@ -1196,6 +1497,9 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
             bgr_fake, M = face_swapper.get(
                 frame, target_face, source_face, paste_back=False
             )
+        if mask_after and isinstance(bgr_fake, np.ndarray):
+            # Where the paste made it before: after the swap, on this thread.
+            occlusion = (M, _done(_mask_noting(frame, M, size, kps, live)))
     except Exception as e:
         if occlusion:
             occlusion[1].cancel()  # no swap to mask: drop the job if it has not started
@@ -1366,7 +1670,15 @@ class AsyncLiveSwapper:
 
         try:
             kps = np.asarray(target_face.kps, dtype=np.float32)
-            aimg, M = face_align.norm_crop2(frame, kps, face_swapper.input_size[0])
+            size = face_swapper.input_size[0]
+            aimg = None
+            masked = getattr(modules.globals, "occlusion_mask", False) and occlusion_mask_ready()
+            if masked:
+                kps, aimg = _uncover(frame, kps, size, _live())  # a face something covered a frame ago: completed
+            if aimg is None:
+                aimg, M = face_align.norm_crop2(frame, kps, size)
+            else:
+                M = face_align.estimate_norm(kps, size)
         except Exception as e:
             print(f"Error during face swap: {e}")
             return frame
@@ -1391,7 +1703,14 @@ class AsyncLiveSwapper:
                 result = self._result
         if not usable(result):
             return frame
-        return paste_swapped_face(frame, result[1], M, target_face)
+        if not masked:
+            return paste_swapped_face(frame, result[1], M, target_face)
+        try:  # the mask the paste made itself before, on this thread as then: here it is noted too
+            alpha = _mask_noting(frame, M, size, kps, _live())
+        except Exception as e:
+            _say_swap_failed(e)
+            return frame
+        return paste_swapped_face(frame, result[1], M, target_face, (M, _done(alpha)))
 
     def clear(self) -> None:
         """Forget the current result and any waiting crop, e.g. because the
@@ -1951,6 +2270,7 @@ def process_image(source_path: str, target_path: str, output_path: str) -> None:
     global PREVIOUS_FRAME_RESULT
     PREVIOUS_FRAME_RESULT = None
     # ---
+    forget_faces()
 
     use_v2 = getattr(modules.globals, "map_faces", False)
 
@@ -2008,6 +2328,7 @@ def process_video(source_path: str, temp_frame_paths: List[str]) -> None:
     global PREVIOUS_FRAME_RESULT
     PREVIOUS_FRAME_RESULT = None
     # ---
+    forget_faces()
 
     mode_desc = "'map_faces'" if getattr(modules.globals, "map_faces", False) else "'simple'"
     if getattr(modules.globals, "map_faces", False) and getattr(modules.globals, "many_faces", False):
@@ -2016,9 +2337,14 @@ def process_video(source_path: str, temp_frame_paths: List[str]) -> None:
 
     # Pass the correct source_path (needed for simple mode in process_frames)
     # The core processing logic handles calling the right frame function (process_frames)
-    modules.processors.frame.core.process_video(
-        source_path, temp_frame_paths, process_frames # Pass the newly modified process_frames
-    )
+    global _IN_ORDER
+    _IN_ORDER = modules.globals.execution_threads <= 1  # several threads: frames come in any order
+    try:
+        modules.processors.frame.core.process_video(
+            source_path, temp_frame_paths, process_frames # Pass the newly modified process_frames
+        )
+    finally:
+        _IN_ORDER = True
 
 # ==========================
 # MASKING FUNCTIONS (Mostly unchanged, added safety checks and minor improvements)

@@ -219,6 +219,70 @@ class OccluderFingerprintTest(unittest.TestCase):
                 handle.write(b"good")
             self.assertEqual(face_swapper._load_occluder("xseg_2"), target)
 
+    def test_coreml_keeps_its_compiled_model_and_a_broken_or_stale_copy_goes(self):
+        asked, there = [], []
+
+        def session(path, providers):
+            asked.append(providers)
+            if isinstance(providers[0], tuple) and "ModelCacheDirectory" in providers[0][1]:
+                there.append(os.path.isdir(providers[0][1]["ModelCacheDirectory"]))  # kept from an earlier load?
+                os.makedirs(providers[0][1]["ModelCacheDirectory"], exist_ok=True)   # as ONNX Runtime does
+            if len(asked) == 2:  # the second load: the kept copy turns out broken
+                raise RuntimeError("could not read the kept model")
+            return path
+
+        coreml = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram"}), "CPUExecutionProvider"]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(face_swapper, "models_dir", folder), \
+             patch.dict(face_swapper.OCCLUDER_SHA256, {"xseg_2": hashlib.sha256(b"good").hexdigest()}), \
+             patch("modules.onnx_optimize.optimize_for_coreml", lambda path, **_kw: path), \
+             patch("modules.processors.frame._onnx_enhancer.build_provider_config", lambda: list(coreml)), \
+             patch.object(onnxruntime, "InferenceSession", session):
+            with open(os.path.join(folder, "xseg_2.onnx"), "wb") as handle:
+                handle.write(b"good")
+            stale, other = (os.path.join(folder, "coreml-cache", name) for name in ("xseg_2-1-1", "xseg_3-1-1"))
+            os.makedirs(stale)
+            os.makedirs(other)
+            face_swapper._load_occluder("xseg_2")
+            kept = asked[0][0][1]["ModelCacheDirectory"]
+            self.assertEqual(os.path.dirname(kept), os.path.join(folder, "coreml-cache"))
+            self.assertTrue(os.path.basename(kept).startswith("xseg_2-"))
+            self.assertEqual(asked[0][0][1]["ModelFormat"], "MLProgram")     # the other options stay
+            self.assertEqual(asked[0][1], "CPUExecutionProvider")
+            self.assertFalse(os.path.exists(stale))                         # of this model's file as it was before
+            self.assertTrue(os.path.exists(other))                          # another model's: not touched
+            self.assertTrue(os.path.isdir(kept))
+            face_swapper._load_occluder("xseg_2")
+            self.assertEqual(asked[1][0][1]["ModelCacheDirectory"], kept)   # the next start finds the same folder
+            self.assertEqual(there, [False, True])                          # still there: its own folder is not cleaned away
+            self.assertEqual(asked[2], coreml)                              # that copy was broken: compiled afresh
+            self.assertFalse(os.path.exists(kept))                          # and the broken copy is gone
+            with open(os.path.join(folder, "xseg_2.onnx"), "ab") as handle:  # same content for the check, another file
+                pass
+            os.utime(os.path.join(folder, "xseg_2.onnx"), ns=(1, 1))
+            face_swapper._load_occluder("xseg_2")
+            self.assertNotEqual(asked[3][0][1]["ModelCacheDirectory"], kept)  # a changed file never meets the old copy
+            with patch.object(onnxruntime, "__version__", "9.9.9"):
+                face_swapper._load_occluder("xseg_2")
+            self.assertNotEqual(asked[4][0][1]["ModelCacheDirectory"], asked[3][0][1]["ModelCacheDirectory"])  # nor a new ONNX Runtime
+            self.assertFalse(os.path.exists(asked[3][0][1]["ModelCacheDirectory"]))
+
+    def test_other_providers_get_their_options_as_before(self):
+        asked = []
+        openvino = [("OpenVINOExecutionProvider", {"device_type": "AUTO"}), "CPUExecutionProvider"]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(face_swapper, "models_dir", folder), \
+             patch.dict(face_swapper.OCCLUDER_SHA256, {"xseg_2": hashlib.sha256(b"good").hexdigest()}), \
+             patch("modules.onnx_optimize.optimize_for_coreml", lambda path, **_kw: path), \
+             patch("modules.processors.frame._onnx_enhancer.build_provider_config", lambda: list(openvino)), \
+             patch.object(onnxruntime, "InferenceSession", lambda path, providers: asked.append(providers) or path):
+            with open(os.path.join(folder, "xseg_2.onnx"), "wb") as handle:
+                handle.write(b"good")
+            os.makedirs(os.path.join(folder, "coreml-cache", "xseg_2-1-1"))
+            face_swapper._load_occluder("xseg_2")
+            self.assertEqual(asked, [openvino])
+            self.assertTrue(os.path.exists(os.path.join(folder, "coreml-cache", "xseg_2-1-1")))  # nothing is cleaned without CoreML
+
     def test_the_pinned_fingerprints_cover_every_model_that_can_be_chosen(self):
         self.assertEqual(set(face_swapper.OCCLUDER_SHA256), set(face_swapper.OCCLUDER_URLS))
 
@@ -366,6 +430,564 @@ class OcclusionAlphaTest(unittest.TestCase):
 
         self.assertLess(int(alpha[52, 88]), 70)    # the first pixel inside the outline, on the eye row
         self.assertLess(int(alpha[52, 87]), 160)
+
+
+class CoveredFaceTest(unittest.TestCase):
+    """A hand in front of the face: the face is remembered as it last looked
+    uncovered, and that is what a covered one is completed from."""
+
+    def setUp(self):
+        from insightface.utils import face_align
+        self.align = face_align
+        self.clock = [1000.0]
+        for target, name, value in ((face_swapper, "_WHOLE", {False: [], True: []}),
+                                    (face_swapper.time, "monotonic", lambda: self.clock[0])):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # A face of its own shape (a long nose, a wide mouth), 2.2 times the template's size.
+        own = face_align.arcface_dst + np.float32([[0, 0], [0, 0], [0, 4], [-3, 1], [3, 1]])
+        self.kps = np.float32(own * 2.2 + [90, 60])
+        self.visible = None  # (x0, y0, x1, y1) of the frame that shows; None: all of it
+
+    def mask(self, frame, M, size):
+        """The mask model's stand-in: the face shows inside ``self.visible``."""
+        shows = np.zeros(frame.shape[:2], np.uint8)
+        x0, y0, x1, y1 = self.visible or (0, 0, frame.shape[1], frame.shape[0])
+        shows[y0:y1, x0:x1] = 255
+        return cv2.warpAffine(shows, M, (size, size), flags=cv2.INTER_NEAREST, borderValue=255)
+
+    def frame(self, value):
+        """A picture around ``value`` (25 either way) that differs from place
+        to place, so that a crop cut a pixel off is another picture."""
+        y, x = np.mgrid[:480, :480]
+        return np.repeat(np.uint8(value + 25 * np.sin(x / 9.0 + y / 14.0))[..., None], 3, axis=2)
+
+    def picture(self, crop):
+        """Which frame a crop was cut from: the ``value`` it was made around."""
+        return int(round(float(crop.mean()) / 10.0)) * 10
+
+    def note(self, value, kps=None, size=128, mask=None, live=False):
+        """One frame of the film: its mask made and noted, as swap_face does beside the swap."""
+        kps = np.float32(self.kps if kps is None else kps)
+        with patch.object(face_swapper, "occlusion_alpha", mask or self.mask):
+            return face_swapper._mask_noting(self.frame(value), self.align.estimate_norm(kps, size), size, kps, live)
+
+    def showing(self, share, hand=True):
+        """A 128-px mask with about ``share`` of the face's middle left to see:
+        covered from the chin up (a hand: over the mouth's corners from the
+        first row on), or with ``hand=False`` from the top down (hair: every
+        key point stays in the open)."""
+        middle, alpha = face_swapper._face_middle(), np.full((128, 128), 255, np.uint8)
+        for row in (range(127, 0, -1) if hand else range(0, 48)):
+            if (alpha * middle).sum() / (255.0 * middle.sum()) <= share:
+                break
+            alpha[row] = 0
+        return alpha
+
+    def completed(self, kps=None):
+        """Whether the next frame of the face at ``kps`` is completed from a remembered one."""
+        return face_swapper._uncover(self.frame(200), np.float32(self.kps if kps is None else kps), 128)[1] is not None
+
+    def resized(self, by):
+        """The face ``by`` times as large, its eyes' centre where it was."""
+        centre = self.kps[:2].mean(axis=0)
+        return np.float32(centre + (self.kps - centre) * by)
+
+    def test_a_face_is_remembered_at_its_fullest_and_covered_means_a_key_point_covered_and_less_to_see(self):
+        whole = face_swapper._WHOLE[False]
+        see = lambda value, share, kps=None, hand=True: self.note(value, kps, mask=lambda *_a: self.showing(share, hand))  # noqa: E731
+        see(50, 1.0)                                                # uncovered: remembered, nothing to complete
+        self.assertEqual(len(whole), 1)
+        self.assertFalse(self.completed())
+        see(200, 0.5)
+        self.assertEqual(self.picture(whole[0]["crop"]), 50)        # the uncovered picture stays, not the hand's
+        self.assertTrue(self.completed())
+        self.assertTrue(self.completed(self.kps + 20))              # the same face a little further on
+        self.assertFalse(self.completed(self.kps + 200))            # not a face elsewhere
+        self.assertFalse(self.completed(self.resized(0.5)))         # nor one half the size in its place
+        long_nosed = self.kps + np.float32([[0, 0], [0, 0], [0, 6], [0, 0], [0, 0]])
+        see(90, 0.99, long_nosed, hand=False)                       # about as much to see: the fresher view,
+        self.assertEqual(self.picture(whole[0]["crop"]), 90)        # its picture, its mask and its key points
+        np.testing.assert_array_equal(whole[0]["was"], self.showing(0.99, hand=False))
+        M = self.align.estimate_norm(long_nosed, 128)
+        np.testing.assert_allclose(whole[0]["layout"], long_nosed @ M[:, :2].T + M[:, 2], atol=1e-3)
+        self.assertGreater(float(np.abs(whole[0]["layout"] - self.kps @ M[:, :2].T - M[:, 2]).max()), 1.0)
+        self.assertFalse(self.completed())
+        for share, hand in ((0.95, False), (0.95, True), (0.85, False)):
+            # Less to see, yet not covered: a little missing at the chin, or a
+            # lot with every key point in the open (hair, a turned head).
+            see(120, share, hand=hand)
+            self.assertEqual(self.picture(whole[0]["crop"]), 90, (share, hand))
+            self.assertFalse(self.completed(), (share, hand))
+
+        def a_corner_of_the_mouth_part_hidden(*_a):  # and a lot missing elsewhere: covered
+            alpha = self.showing(0.85, hand=False)
+            M = self.align.estimate_norm(self.kps, 128)
+            x, y = np.rint(self.kps[3] @ M[:, :2].T + M[:, 2]).astype(int)
+            alpha[y - 3:y + 4, x + 2:x + 4] = 0     # 2 of the 7 columns around it
+            return alpha
+
+        self.note(200, mask=a_corner_of_the_mouth_part_hidden)
+        self.assertTrue(self.completed())
+        for _second in range(10):                                   # a hand resting at the mouth, little hidden,
+            self.clock[0] += 1.0                                    # however long: its best stands
+            see(120, 0.95)
+        self.assertEqual(whole[0]["shown"], 1.0)
+        self.assertFalse(self.completed())
+        see(200, 0.9)                                               # over the mouth and a tenth missing: covered
+        self.assertTrue(self.completed())
+        see(60, 0.7, self.kps + 200, hand=False)                    # a face first seen half hidden is not remembered,
+        see(60, 0.9, self.kps + 200)                                # nor one with its mouth covered
+        self.assertEqual(len(whole), 1)
+        see(70, 0.85, self.kps + 200, hand=False)                   # mostly visible: remembered, to be bettered
+        self.assertEqual(len(whole), 2)
+        see(80, 1.0, self.kps + 200)
+        self.assertEqual([w["shown"] for w in whole], [1.0, 1.0])
+        # Under a hand the face stays remembered as it was, however long the
+        # hand stays and wherever the head goes meanwhile.
+        for second in range(1, 6):
+            self.clock[0] += 1.0
+            see(200, 0.5, self.kps + 30 * second)
+            self.assertTrue(self.completed(self.kps + 30 * second), second)
+        self.assertEqual(len(whole), 1)                             # the other face, not seen for 5 s, is forgotten
+        self.assertEqual((self.picture(whole[0]["crop"]), whole[0]["shown"]), (90, 1.0))
+        # With every key point in the open its best comes down: a face that reads
+        # lower for good (turned, other light, someone else) becomes the remembered one.
+        there = self.kps + 150
+        for half_second in range(12):
+            self.clock[0] += 0.5
+            see(110, 0.9, there, hand=False)
+            self.assertFalse(self.completed(there))
+            if half_second == 3:
+                self.assertEqual(self.picture(whole[0]["crop"]), 90)    # not in 2 seconds,
+        self.assertEqual(self.picture(whole[0]["crop"]), 110)           # in 6
+        self.assertLess(whole[0]["shown"], 0.93)
+        see(200, 0.75, there)                                       # and a hand is told by what that one showed
+        self.assertTrue(self.completed(there))
+        self.assertEqual(self.picture(whole[0]["crop"]), 110)
+        self.clock[0] += face_swapper.WHOLE_KEEP_S + 0.1            # not seen for a while: forgotten
+        self.assertFalse(self.completed(there))
+        self.assertEqual(whole, [])
+        self.assertIsNone(self.note(50, mask=lambda *_a: None))     # no mask: nothing noted
+        self.assertEqual(whole, [])
+
+    def nose_aside(self, by):
+        """The face with its nose ``by`` eye distances to one side: about 0.2 at 25 degrees, 0.3 at 35, 0.45 at 45."""
+        kps = self.kps.copy()
+        kps[2, 0] += by * float(np.linalg.norm(self.kps[1] - self.kps[0]))
+        return kps
+
+    @staticmethod
+    def side_hidden(left=False):
+        """A mask with one eye and what is beyond it not face: a hand there, or a turned head's own outline."""
+        def mask(*_a):
+            alpha = np.full((128, 128), 255, np.uint8)
+            alpha[:, slice(None, 52) if left else slice(76, None)] = 0
+            return alpha
+        return mask
+
+    def test_a_head_turned_far_aside_is_not_taken_for_covered(self):
+        centre = self.kps.mean(axis=0)
+        z = (self.kps[:, 0] - centre[0] + 1j * (self.kps[:, 1] - centre[1])) * np.exp(1j * np.deg2rad(40.0))
+        tilted = np.float32(np.stack([z.real, z.imag], axis=1) + centre)  # the head on one side, facing the camera
+        aside, hidden = self.nose_aside, self.side_hidden
+        # Each case: the looks with every key point in the open, then the
+        # look with one side hidden. Facing the camera, or turned a little,
+        # something is in front of that eye. Turned far aside, it is the
+        # head's own outline, and nothing to complete: to either side, seen
+        # there or on its way there. The face finder's guess for a covered
+        # nose can land far aside too: that alone says nothing.
+        for case, (seen, then, mask, covered) in enumerate((
+                ([self.kps], self.kps, hidden(), True),
+                ([self.kps], aside(0.25), hidden(), True),
+                ([tilted], tilted, hidden(), True),
+                ([aside(0.4)], aside(0.4), hidden(), False),
+                ([aside(-0.4)], aside(-0.4), hidden(left=True), False),
+                ([self.kps, aside(0.12)], aside(0.4), hidden(), False),     # turning: 0, 0.12, and now out of sight
+                ([aside(-0.12), aside(0.12)], aside(0.4), hidden(), False),  # the same, from the other side
+                ([self.kps, aside(0.2)], aside(0.2), hidden(), True),       # turning as a hand arrives, not far
+                ([self.kps, self.kps], aside(0.4), hidden(), True))):       # stood still: the nose is a guess
+            face_swapper.forget_faces()
+            for kps in seen:
+                self.note(50, kps)
+            self.note(200, then, mask=mask)
+            self.assertEqual(face_swapper._WHOLE[False][0]["covered"], covered, case)
+            self.assertEqual(self.completed(then), covered, case)
+
+    def test_a_remembered_view_serves_the_face_turned_as_it_is_in_it(self):
+        whole = face_swapper._WHOLE[False]
+        less = lambda *_a: self.showing(0.9, hand=False)  # noqa: E731
+        turned = self.nose_aside(0.2)
+
+        def a_corner_of_the_mouth_hidden(kps):  # something small that stays: a microphone
+            def mask(*_a):
+                alpha = self.showing(0.85, hand=False)
+                M = self.align.estimate_norm(kps, 128)
+                x, y = np.rint(kps[4] @ M[:, :2].T + M[:, 2]).astype(int)
+                alpha[y - 3:y + 4, x - 3:x + 4] = 0
+                return alpha
+            return mask
+
+        self.note(50)
+        self.note(120, mask=less)                                   # facing as before and showing less: the fuller view stays
+        self.assertEqual((self.picture(whole[0]["crop"]), whole[0]["shown"]), (50, 1.0))
+        self.note(200, mask=a_corner_of_the_mouth_hidden(self.kps))
+        self.assertTrue(self.completed())                           # covered, as far as the app can tell
+        # The head turns with that corner still hidden: less shows because
+        # it has turned, and the view facing the camera is not one to put
+        # its key points by.
+        self.note(200, turned, mask=a_corner_of_the_mouth_hidden(turned))
+        self.assertFalse(whole[0]["covered"])
+        self.assertFalse(self.completed(turned))
+        self.note(120, turned, mask=less)                           # turned with every key point in the open: that
+        self.assertEqual(self.picture(whole[0]["crop"]), 120)       # view is the remembered one at once,
+        self.assertAlmostEqual(whole[0]["shown"], 0.9, delta=0.02)  # with what it shows as the face's best
+        M = self.align.estimate_norm(turned, 128)
+        np.testing.assert_allclose(whole[0]["layout"], turned @ M[:, :2].T + M[:, 2], atol=1e-3)
+        self.note(200, turned, mask=a_corner_of_the_mouth_hidden(turned))
+        self.assertFalse(self.completed(turned))                    # 0.85 of 0.9: not clearly less
+        self.note(200, turned, mask=self.side_hidden())
+        self.assertTrue(self.completed(turned))                     # a hand over that eye: completed from the turned view
+
+    def test_a_face_of_live_and_one_of_a_file_at_the_same_place_are_remembered_apart(self):
+        self.note(50, live=True)                                    # the camera's face,
+        self.note(120)                                              # a file's (saved while Live runs), same place
+        self.visible = (0, 0, 480, int(self.kps[2, 1]))             # a hand over the camera person's mouth
+        self.note(200, live=True)
+        self.assertFalse(self.completed())                          # the file's face has nothing over it
+        crop = face_swapper._uncover(self.frame(200), self.kps, 128, True)[1]
+        self.assertEqual(self.picture(crop[100:]), 50)              # completed from the camera's face, not the file's
+        # Several threads on a file's frames (no order to go by) leave Live's memory working.
+        with patch.object(face_swapper, "_IN_ORDER", False):
+            self.assertIsNotNone(face_swapper._uncover(self.frame(200), self.kps, 128, True)[1])
+            self.visible = None                                     # the hand is gone
+            self.note(200, live=True)
+            self.assertFalse(face_swapper._WHOLE[True][0]["covered"])
+
+    def test_of_two_faces_in_reach_the_nearer_is_the_one_remembered(self):
+        for by in (0.75, 1.0):                                      # a smaller face, or one as large,
+            face_swapper.forget_faces()
+            self.visible = None
+            self.note(50)
+            for aside in (240, 190, 140, 90, 50, 30):               # comes up close beside it
+                behind = self.resized(by) + np.float32([aside, 5])
+                self.note(120, behind)
+            self.assertEqual(len(face_swapper._WHOLE[False]), 2)
+            self.assertEqual([self.picture(w["crop"]) for w in face_swapper._WHOLE[False]], [50, 120])
+            self.visible = (0, 0, 480, int(behind[2, 1]))           # its mouth goes behind something
+            self.note(200, behind)
+            self.assertEqual([w["covered"] for w in face_swapper._WHOLE[False]], [False, True], by)
+            self.assertFalse(self.completed())                      # the first face has nothing over it
+            self.assertEqual(self.picture(face_swapper._uncover(self.frame(200), behind, 128)[1][100:]), 120)
+        # The nearest by place can be a face of another size (far behind): not that one.
+        face_swapper.forget_faces()
+        self.visible = None
+        self.note(50)
+        self.note(120, self.resized(0.4) + np.float32([10, 0]))
+        moved = self.kps + np.float32([25, 0])
+        self.visible = (0, 0, 480, int(moved[2, 1]))
+        self.note(200, moved)
+        self.assertEqual([w["covered"] for w in face_swapper._WHOLE[False]], [True, False])
+
+    def test_covered_key_points_go_where_the_remembered_face_had_them_and_the_model_gets_a_whole_face(self):
+        # The head has moved since it was last seen uncovered (off by 0.6 px at most, of 77 between the eyes);
+        # or moved, turned and come closer in that one frame (the turn and size are held a little: 3 px of 85).
+        for size, turn, near in ((128, 1.0, 0.6), (256, 1.0, 0.6), (128, 1.1 * np.exp(1j * np.deg2rad(4.0)), 3.0)):
+            face_swapper.forget_faces()
+            self.visible = None
+            self.note(50, size=size)
+            kps, crop = face_swapper._uncover(self.frame(50), self.kps, size)
+            np.testing.assert_array_equal(kps, self.kps)
+            self.assertIsNone(crop)                                 # not covered: swapped as usual
+            # A hand covers it from under the eyes down.
+            z = (self.kps[:, 0] + 1j * self.kps[:, 1]) * turn + (12 - 30j)
+            truth = np.float32(np.stack([z.real, z.imag], axis=1))
+            found = truth.copy()
+            found[2:] += [9, 6]                                     # the face finder's guess under the hand
+            hand = int(truth[:2, 1].max() + 0.45 * (truth[2, 1] - truth[:2, 1].max()))
+            self.visible = (0, 0, 480, hand)
+            self.note(200, found, size)                             # the frame the hand arrives in: drawn as before, noted
+            kps, crop = face_swapper._uncover(self.frame(200), found, size)   # the next one
+            np.testing.assert_array_equal(kps[:2], found[:2])       # the eyes show: the finder's own
+            self.assertLess(float(np.abs(kps[2:] - truth[2:]).max()), near, (size, turn))  # the rest: as the face had them
+            self.assertEqual(crop.shape, (size, size, 3))
+            # The crop is cut where the placed points put the face. What shows in it is the camera's own picture,
+            # what the hand covers is the remembered face, cut where that face was.
+            M = self.align.estimate_norm(kps, 128) * (size / 128.0)
+            now = cv2.warpAffine(self.frame(200), M, (size, size), borderValue=0.0)
+            then = cv2.warpAffine(self.frame(50), self.align.estimate_norm(self.kps, 128), (128, 128), borderMode=cv2.BORDER_REPLICATE)
+            if size != 128:
+                then = cv2.resize(then, (size, size), interpolation=cv2.INTER_CUBIC)
+            shows = self.mask(self.frame(200), M, size)
+            well = np.ones((size // 32 + 3, size // 32 + 3), np.uint8)  # away from the edge of the hand
+            open_, under = cv2.erode(shows, well) == 255, cv2.erode(255 - shows, well) == 255
+            np.testing.assert_array_equal(crop[open_], now[open_])
+            self.assertLess(int(np.abs(crop[under].astype(int) - then[under]).max()), 3, (size, turn))
+            self.assertGreater(int(under.sum()), size * size // 4)
+            self.assertGreater(int(open_.sum()), size * size // 8)
+
+    def test_what_was_not_face_in_the_remembered_view_is_not_taken_from_it(self):
+        # Hair over the forehead then and now, a hand over the mouth now: the hair stays the camera's own.
+        self.visible = (0, 120, 480, 480)
+        self.note(50)
+        hand = int(self.kps[2, 1])
+        self.visible = (0, 120, 480, hand)
+        self.note(200)
+        kps, crop = face_swapper._uncover(self.frame(200), self.kps, 128)
+        M = self.align.estimate_norm(kps, 128)
+        now = cv2.warpAffine(self.frame(200), M, (128, 128), borderValue=0.0)
+        then = cv2.warpAffine(self.frame(50), M, (128, 128), borderMode=cv2.BORDER_REPLICATE)
+        hair, under = int((M @ [0, 120, 1])[1]) - 4, int((M @ [0, hand, 1])[1]) + 4
+        self.assertGreater(hair, 12)
+        np.testing.assert_array_equal(crop[:hair], now[:hair])
+        np.testing.assert_array_equal(crop[under:], then[under:])
+
+    def test_a_point_at_the_edge_of_the_hand_is_part_the_finders_part_the_remembered_one(self):
+        self.note(50)
+        found = self.kps.copy()
+        found[2] += [8, 0]                                          # the nose: guessed 8 px off
+        placed = []
+        for edge in (-12, 0, 1, 2, 3, 4, 5, 6, 12):                 # the hand's edge passing over the nose
+            self.visible = (0, 0, 480, int(self.kps[2, 1]) + edge)
+            self.note(200, found)
+            placed.append(float(face_swapper._uncover(self.frame(200), found, 128)[0][2, 0] - self.kps[2, 0]))
+        self.assertLess(abs(placed[0]), 0.6)                        # covered: where the face had it
+        self.assertAlmostEqual(placed[-1], 8.0, places=3)           # in the open: the finder's own
+        self.assertEqual(placed, sorted(placed))                    # and step by step in between, not in one jump
+        self.assertGreaterEqual(len({round(p, 1) for p in placed if 0.5 < p < 7.5}), 2, placed)
+
+    def test_with_one_point_showing_the_face_is_placed_turned_and_sized_as_it_last_was(self):
+        guesses = np.float32([[0, 0], [11, -8], [-9, 12], [14, 10], [-12, 7]])  # the face finder's, under the hand
+
+        def one_point(truth, right=15):
+            """The face at ``truth`` with only its first key point showing: (found, placed, crop)."""
+            x, y = truth[0].astype(int)
+            self.visible = (x - 14, y - 14, x + right, y + 15)
+            self.note(200, truth + guesses)
+            return (truth + guesses, *face_swapper._uncover(self.frame(200), truth + guesses, 128))
+
+        self.note(50)
+        truth = self.kps + np.float32([15, 9])
+        found, kps, crop = one_point(truth)
+        self.assertLess(float(np.abs(kps - truth).max()), 0.6)
+        self.assertIsNotNone(crop)
+        # Nothing showing at all: the finder's points stay, there is nothing to place them by.
+        self.visible = (0, 0, 1, 1)
+        self.note(200, found)
+        kps, crop = face_swapper._uncover(self.frame(200), found, 128)
+        np.testing.assert_array_equal(kps, found)
+        self.assertIsNotNone(crop)
+        # Half of one point showing: the others go part of the way only.
+        face_swapper.forget_faces()
+        self.visible = None
+        self.note(50)
+        found, kps, _crop = one_point(truth, right=1)
+        part = float(np.linalg.norm(kps[4] - found[4]) / np.linalg.norm(truth[4] - found[4]))
+        self.assertTrue(0.05 < part < 0.8, part)
+        # Seen uncovered again from closer: placed at that size.
+        self.visible = None
+        self.note(60, self.resized(1.2))
+        _found, kps, _crop = one_point(self.resized(1.2) + np.float32([15, 9]))
+        self.assertLess(float(np.abs(kps - (self.resized(1.2) + np.float32([15, 9]))).max()), 0.6)
+        # Come closer under the hand, the eyes still showing: placed at about that size
+        # (27 px off at the size it had uncovered).
+        face_swapper.forget_faces()
+        self.visible = None
+        self.note(50)
+        closer = self.resized(1.3)
+        self.visible = (0, 0, 480, int(closer[1, 1] + 0.45 * (closer[2, 1] - closer[1, 1])))
+        self.note(200, closer + guesses * [[0], [0], [1], [1], [1]])
+        face_swapper._uncover(self.frame(200), np.float32(closer + guesses * [[0], [0], [1], [1], [1]]), 128)
+        _found, kps, _crop = one_point(closer)
+        self.assertLess(float(np.abs(kps - closer).max()), 6.0)
+
+    def test_frames_swapped_by_several_threads_at_once_use_no_memory(self):
+        import modules.processors.frame.core as frame_core
+        whole = face_swapper._WHOLE[False]
+        self.note(50)
+        self.visible = (0, 0, 480, int(self.kps[2, 1]))
+        self.note(200)
+        self.assertTrue(self.completed())
+        with patch.object(face_swapper, "_IN_ORDER", False):
+            self.assertFalse(self.completed())                      # there is no frame before to go by
+            del whole[:]
+            self.visible = None
+            self.assertIsNotNone(self.note(50))                     # the mask is made as ever, and nothing noted
+            self.assertEqual(whole, [])
+        # The path that writes a video's frames to disk swaps them on several threads.
+        seen = []
+
+        def frames(*_a):
+            seen.append((face_swapper._IN_ORDER, list(whole)))
+            if len(seen) == 3:
+                raise RuntimeError("the video failed")
+
+        face_swapper._WHOLE[True].append("Live's")                  # Live runs meanwhile: its faces stay
+        for threads, in_order in ((4, False), (1, True), (2, False)):
+            self.visible = None
+            self.note(50)
+            with patch.object(modules.globals, "execution_threads", threads), \
+                 patch.object(frame_core, "process_video", frames), \
+                 patch.object(face_swapper, "update_status", lambda *_: None):
+                try:
+                    face_swapper.process_video("source.jpg", [])
+                except RuntimeError:
+                    self.assertEqual(len(seen), 3)
+            self.assertEqual(seen[-1], (in_order, []))              # and with the last file's faces forgotten
+            self.assertEqual(face_swapper._WHOLE[True], ["Live's"])
+            self.assertTrue(face_swapper._IN_ORDER)                 # back on afterwards, also after a failure
+
+    def test_a_picture_a_video_a_preview_and_a_live_session_start_with_no_face_remembered(self):
+        import contextlib
+        import io
+        import modules.processors.frame.core as frame_core
+        files, live = face_swapper._WHOLE[False], face_swapper._WHOLE[True]
+        live.append("Live's")                                       # a file is saved while Live runs: Live's faces stay
+        self.note(50)
+        with patch.object(face_swapper, "imread_unicode", lambda *_a, **_k: None), \
+             patch.object(face_swapper, "update_status", lambda *_: None):
+            face_swapper.process_image("source.jpg", "no.jpg", "out.jpg")
+        self.assertEqual((files, live), ([], ["Live's"]))
+        self.note(50)
+        with patch.object(frame_core, "get_frame_processors_modules", lambda *_: [face_swapper]), \
+             patch("modules.utilities.get_video_dimensions", side_effect=RuntimeError("no video")), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(frame_core.process_video_in_memory("", "no.mp4", 30.0))
+        self.assertEqual(files, [])
+        tries = []
+
+        def pipe(*_a):  # the video's frames: a card's own encoder fails at the end, the video is made again
+            tries.append(list(files))
+            self.visible = None
+            self.note(50)
+            return len(tries) == 2
+
+        with patch.object(frame_core, "get_frame_processors_modules", lambda *_: [face_swapper]), \
+             patch("modules.utilities.get_video_dimensions", return_value=(64, 64)), \
+             patch("modules.utilities.estimate_frame_count", return_value=1), \
+             patch.object(modules.globals, "execution_providers", ["CUDAExecutionProvider"]), \
+             patch.object(modules.globals, "video_encoder", "libx264"), \
+             patch.object(frame_core, "_run_pipe_pipeline", pipe), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(frame_core.process_video_in_memory("", "no.mp4", 30.0))
+        self.assertEqual(tries, [[], []])
+
+        class _Stop(Exception):
+            pass
+
+        def process_frame(*_a):  # the slider of the preview: any frame of the video, in any order
+            self.assertEqual((files, live), ([], ["Live's"]))
+            raise _Stop
+
+        self.note(50)
+        swapper = SimpleNamespace(forget_faces=face_swapper.forget_faces, process_frame=process_frame)
+        with patch.object(frame_core, "get_frame_processors_modules", lambda *_: [swapper]), \
+             patch.object(modules.globals, "source_path", "source.jpg"), \
+             patch.object(modules.globals, "target_path", "target.mp4"), \
+             patch.object(modules.globals, "nsfw_filter", False), \
+             patch.object(ui, "update_status", lambda *_: None), \
+             patch.object(ui, "get_video_frame", lambda *_: self.frame(200)), \
+             patch.object(ui, "imread_unicode", lambda *_a, **_k: self.frame(50)), \
+             patch.object(ui, "get_source_face", lambda *_: object()):
+            with self.assertRaises(_Stop):
+                ui.PreviewWindow.refresh_frame(SimpleNamespace(), 40)
+
+        self.note(50)
+        capture_q, processed_q, stop = queue.Queue(maxsize=2), queue.Queue(maxsize=2), threading.Event()
+        lives = []                                                  # whose faces a swap on the worker's thread would be
+        with patch.object(ui, "imread_unicode", lambda *_a, **_kw: None), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: []), \
+             patch.object(ui, "detect_one_face_fast", lambda *_: lives.append(face_swapper._live())), \
+             patch.object(ui, "update_status", lambda *_: None), \
+             patch.object(modules.globals, "map_faces", False), \
+             patch.object(modules.globals, "many_faces", False), \
+             patch.object(modules.globals, "source_path", None), \
+             patch.object(modules.globals, "virtual_camera", False):
+            worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
+            worker.start()
+            try:
+                capture_q.put(np.zeros((16, 32, 3), np.uint8), timeout=5)
+                processed_q.get(timeout=5)
+                self.assertEqual(live, [])                          # a live session starts with none of its own,
+                live.append("this session's")
+                capture_q.put(np.zeros((16, 32, 3), np.uint8), timeout=5)
+                processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+        self.assertEqual(lives, [True, True])                       # its swaps remember Live's faces,
+        self.assertFalse(face_swapper._live())                      # this thread's a file's
+        self.assertEqual(live, ["this session's"])                  # keeps them from frame to frame,
+        self.assertEqual(len(files), 1)                             # and leaves a file's alone
+
+    def test_swap_face_gives_the_swap_model_the_completed_face_and_pastes_where_it_was_placed(self):
+        placed = self.kps + np.float32([10, 0])
+        given, masked, uncovered = [], [], []
+        self.addCleanup(setattr, face_swapper.LIVE_THREAD, "on", False)
+
+        class _Swapper:
+            input_size = (128, 128)
+
+            def get(self, *_a, **_k):
+                raise AssertionError("the swap model was given the frame's own crop")
+
+        def swap_aligned(_swapper, _source, aimg, boost=1):
+            given.append((aimg, boost))
+            return np.full((*aimg.shape[:2], 3), 250, np.uint8)
+
+        frame = np.full((400, 400, 3), 10, np.uint8)
+        target = SimpleNamespace(kps=self.kps)
+        source = SimpleNamespace(normed_embedding=np.ones(512, dtype=np.float32))
+        # The mask beside the swap (CPU) or after it (CUDA); the face as the model takes it, or a close one in four
+        # tiles; a file's frame, or (the second and third) Live's, whose faces are remembered apart.
+        for providers, boost in ((["CPUExecutionProvider"], 1), (["CUDAExecutionProvider", "CPUExecutionProvider"], 1),
+                                 (["CPUExecutionProvider"], 2)):
+            size = 128 * boost
+            face_swapper.LIVE_THREAD.on = live = len(uncovered) > 0
+            completed = np.full((size, size, 3), 77, np.uint8)
+            mask = np.full((size, size), 255, np.uint8)
+            mask[size // 2:] = 0
+
+            def mask_noting(_frame, M, size, kps, live, mask=mask):
+                masked.append((M, size, kps, live))
+                return mask
+
+            def uncover(_frame, _kps, _size, live, completed=completed):
+                uncovered.append(live)
+                return placed, completed
+
+            del given[:], masked[:]
+            uncovered.append(None)
+            with patch.object(modules.globals, "occlusion_mask", True), \
+                 patch.object(modules.globals, "execution_providers", providers), \
+                 patch.object(modules.globals, "opacity", 1.0), \
+                 patch.object(modules.globals, "mouth_mask", False), \
+                 patch.object(modules.globals, "poisson_blend", False), \
+                 patch.object(face_swapper, "_OCCLUDERS", [object()]), \
+                 patch.object(face_swapper, "_HAS_TORCH_CUDA", False), \
+                 patch.object(face_swapper, "COLOR_MATCH", False), \
+                 patch.object(face_swapper, "_boost", lambda *_a, boost=boost: boost), \
+                 patch.object(face_swapper, "get_face_swapper", lambda: _Swapper()), \
+                 patch.object(face_swapper, "_uncover", uncover), \
+                 patch.object(face_swapper, "_mask_noting", mask_noting), \
+                 patch.object(face_swapper, "_swap_aligned_face", swap_aligned), \
+                 patch.object(face_swapper, "_swap_tiles", swap_aligned), \
+                 patch.object(face_swapper, "occlusion_alpha", lambda *_a: self.fail("the mask was made a second time")):
+                out = face_swapper.swap_face(source, target, frame.copy())
+            self.assertEqual(len(given), 1, (providers, boost))
+            self.assertIs(given[0][0], completed)
+            self.assertEqual(given[0][1], boost)                        # a close face: through the tiles, at their size
+            M = self.align.estimate_norm(placed, size)
+            self.assertEqual(len(masked), 1, (providers, boost))        # one mask pass, for where the face is drawn
+            np.testing.assert_array_equal(masked[0][0], M)
+            self.assertEqual(masked[0][1], size)
+            np.testing.assert_array_equal(masked[0][2], placed)         # and noted with the placed points
+            self.assertEqual((uncovered[-1], masked[0][3]), (live, live))   # in Live's memory or the files'
+            back = cv2.invertAffineTransform(M)
+            upper, lower = (back @ [size / 2, size * 0.3, 1]).astype(int), (back @ [size / 2, size * 0.8, 1]).astype(int)
+            self.assertGreater(int(out[upper[1], upper[0], 0]), 200)    # swapped where the placed points put the face,
+            self.assertEqual(int(out[lower[1], lower[0], 0]), 10)       # the covered part left as the camera has it
 
 
 class OccluderAutoSelectTest(unittest.TestCase):

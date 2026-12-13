@@ -11,7 +11,11 @@ another version of the app with the same frames.
 still: one frame repeated with fresh sensor noise (truth: the face does not move)
 pan:   the same frame slid/zoomed/rotated on a known path (truth: known exactly)
 clip:  the recorded clip (truth: the detector on every frame, smoothed both ways)
-cover: the clip with a grey card sliding across the face and back
+cover: the clip with a grey card sliding across the face and back; or, with
+       --cover-picture hand.png --cover-eyes 518,346,598,337, with that picture
+       (a hand cut out, see-through around it) coming up from under the chin to
+       over one eye and going back, held where it was held in front of the face
+       whose eyes were at those two points of it
 
 The window's workers, queues and timer are the app's own (WebcamPreviewWindow
 with the camera replaced). Only the display step is replaced by a recorder.
@@ -41,6 +45,8 @@ p.add_argument("--label", default="")
 p.add_argument("--slow-ms", type=float, default=0.0, help="add this to every swap pass: a slower computer")
 p.add_argument("--slow-look-ms", type=float, default=0.0, help="add this to every face search: a slow processor")
 p.add_argument("--set", action="append", default=[], help="NAME=VALUE: a modules.ui constant for this run")
+p.add_argument("--cover-picture", default="", help="cover: a picture with an alpha channel in place of the grey card")
+p.add_argument("--cover-eyes", default="", help="x1,y1,x2,y2: the eyes of the face that picture covered, in the picture")
 args = p.parse_args()
 
 sys.path.insert(0, args.repo)
@@ -165,11 +171,23 @@ else:
 if args.case == "cover":
     # A grey card slides across the face and back (frames 90..210): the detector
     # loses the face under it. Truth stays the uncovered key points.
+    cover = cv2.imread(args.cover_picture, cv2.IMREAD_UNCHANGED) if args.cover_picture else None
+    if args.cover_picture and (cover is None or cover.ndim != 3 or cover.shape[2] != 4):
+        sys.exit(f"--cover-picture: no picture with a see-through part could be read from {args.cover_picture}")
     for i in range(N):
         t = (i - 90) / 120.0
         if 0 <= t <= 1:
             k = truth[i]
             iod = float(np.linalg.norm(k[1] - k[0]))
+            if cover is not None:
+                a, b = np.float32(args.cover_eyes.split(",")).reshape(2, 2)
+                turn = complex(*(k[1] - k[0])) / complex(*(b - a))  # size and turn, as one complex number
+                A = np.float32([[turn.real, -turn.imag, 0], [turn.imag, turn.real, 0]])
+                A[:, 2] = k[0] - A[:, :2] @ a + [0, (1.6 - 1.85 * (1 - abs(2 * t - 1))) * iod]
+                laid = cv2.warpAffine(cover, A, (W, H))
+                see = laid[..., 3:].astype(np.float32) / 255
+                frames[i][:] = np.rint(frames[i] * (1 - see) + laid[..., :3] * see)
+                continue
             cx = k[2][0] + (abs(2 * t - 1) * 2 - 1) * 2.0 * iod
             y0, y1 = int(k[0][1] - 0.2 * iod), int(k[3][1] + 0.5 * iod)
             x0, x1 = int(cx - 0.9 * iod), int(cx + 0.9 * iod)
@@ -327,6 +345,7 @@ span = (rows[-1][1] - rows[0][1]) if len(rows) > 1 else 1.0
 delay_ms = [1000 * (t - read_at[i]) for i, t, _ in rows if i in read_at]
 
 errs, offs, err_looked, err_carried = [], [], [], []
+each = {}  # frame number -> how far off its swap was drawn
 for i in distinct:
     if i not in pastes:
         continue
@@ -334,6 +353,7 @@ for i in distinct:
     used = template_in_frame(M, size)
     true = truth_template(truth[i], 128)
     errs.append(float(np.mean(np.linalg.norm(used - true, axis=1))))
+    each[i] = round(errs[-1], 1)
     (err_looked if i in looked else err_carried).append(errs[-1])
     offs.append((used - true).mean(axis=0))
 errs = np.asarray(errs) if errs else np.zeros(1)
@@ -368,6 +388,7 @@ result = {
     "wobble_px_p95": round(pct(wobble, 95), 2),
     "stage_ms": {k: [round(1000 * float(np.mean(v[5:] or v)), 1), len(v)] for k, v in spent.items()},
     "statuses": statuses[-6:],
+    "offset_px_by_frame": each,
 }
 
 if args.case == "still" and len(rows) > 5:

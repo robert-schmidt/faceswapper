@@ -53,7 +53,10 @@ module.exports = async (win, app, asked, the) => {
       ok(/[\\/]env[\\/]/.test(the.engine()?.child.spawnfile || ''), 'and the engine started by itself, on the Python the app installed');
     }
     await until('the first screen', `document.querySelector('#idle h1') && S.view === 'live'`);
-    ok(/Getting ready/.test(await text('#idle h1')), 'while the models load the window says so');
+    // one look at the page: the heading, the sentence under it and what the engine was doing when they were drawn
+    const [head, said, fetching] = await js(`const i = document.querySelector('#idle'); return [i.querySelector('h1').textContent, i.querySelector('p').textContent, !!S.a.engine?.fetching]`);
+    ok(/Getting ready/.test(head), 'while the models load the window says so');
+    ok(fetching ? /Downloading models/.test(said) : /Nothing is being downloaded/.test(said), `and whether a model is being downloaded (${fetching}): "${said}"`);
     if (scenario === 'early') {  // quit while the models load, once the first of them has its copy in the temp folder
       const pid = the.engine().child.pid, os = require('node:os');
       for (const t = Date.now(); !fs.readdirSync(os.tmpdir()).some((f) => f.startsWith('onnxruntime-') && f.includes(`-${pid}-`)); await sleep(100)) {

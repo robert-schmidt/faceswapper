@@ -50,7 +50,7 @@ def setUpModule():
         setattr(modules.globals, key, copy.deepcopy(value))
     modules.globals.source_path, modules.globals.source_paths, modules.globals.target_path = None, [], None
     # The watcher of the app's presence would read the test runner's own input.
-    with patch.object(engine, "_until_the_app_is_gone", lambda: None):
+    with patch.object(engine, "_until_the_app_is_gone", lambda *_pipe: None):
         _DOOR = engine.open_door()
     # One camera, whatever the test machine has: the window asks once and keeps the answer, also when a reset rebuilds it.
     with patch.object(ui, "load_switch_states"), patch.object(ui, "get_available_cameras", return_value=([0], ["Camera 0"])):

@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import os
 import shutil
@@ -202,7 +203,8 @@ def get_source_face(source_path: str) -> Any:
     from the source, and the average looks more like the person than any one
     photo: ArcFace likeness of swaps to other pictures of the person went
     from 0.60 (one front photo) to 0.74 (front and both sides) through the
-    whole pipeline in local tests. Picking the photo nearest the head turn did
+    whole pipeline in local tests (before bare_forehead, which that measure
+    scores a little lower). Picking the photo nearest the head turn did
     not help. None if the photo is missing, unreadable or shows no face."""
     extra = modules.globals.source_paths
     paths = tuple(extra) if extra and extra[0] == source_path else (source_path,)
@@ -213,6 +215,38 @@ def get_source_face(source_path: str) -> Any:
         return _source_face(paths, stamps, modules.globals.det_size)
     except _Unreadable:
         return None
+
+
+def bare_forehead(frame: Frame, face: Any) -> Any:
+    """``face`` with its identity read again from the photo with the forehead
+    made one skin colour. The colour fades out over the last rows above the
+    eyebrows, which stay as they are, so hair that hangs right down to them
+    still counts in part. For a source photo, never for a target.
+
+    The identity carries the hairline, and the swap models paint it onto the
+    target: a fringe in the photo became a brown smear and patches on a high
+    forehead, hair on a bald head (inswapper_128, hyperswap, alphaface alike).
+    Hair is the target's own in a swap anyway. With the forehead flat, the
+    forehead pixels a swap darkened fell from 334 to 3 and from 398 to 0 on two
+    test faces, and the rest of the face stayed as much like the photo or a
+    little more (ArcFace with both foreheads flat: +0.00 to +0.04 on 11 pairs).
+    """
+    import cv2
+    from insightface.app.common import Face
+    from insightface.utils import face_align
+
+    recogniser = get_face_analyser().models.get("recognition")
+    if recogniser is None or face.kps is None:
+        return face
+    crop = face_align.norm_crop(frame, face.kps, 112)  # eyes on row 52, eyebrows near row 42
+    skin = np.median(crop[56:74, 40:72].reshape(-1, 3), axis=0)  # nose and cheeks
+    above = np.zeros((112, 112), np.float32)
+    above[:34] = 1.0
+    above = cv2.GaussianBlur(above, (0, 0), 3.0)[..., None]  # gone by the eyebrows
+    bare = Face(face)
+    with modules.globals.dml_lock if _is_dml() else contextlib.nullcontext():
+        bare.embedding = recogniser.get_feat((crop * (1.0 - above) + skin * above).astype(np.uint8)).flatten()
+    return bare
 
 
 class _Unreadable(Exception):
@@ -230,6 +264,8 @@ def _source_face(paths: tuple, _stamps: tuple, _det_size: int) -> Any:
     if frame is None:
         raise _Unreadable(paths[0])
     main = get_one_face(frame)
+    if main is not None:
+        main = bare_forehead(frame, main)
     if main is None or len(paths) == 1:
         return main
     faces, left_out, unreadable = [main], [], []
@@ -242,7 +278,7 @@ def _source_face(paths: tuple, _stamps: tuple, _det_size: int) -> Any:
         # The face most like the first photo's: a group photo works too.
         best = max(found, key=lambda f: float(f.normed_embedding @ main.normed_embedding), default=None)
         if best is not None and float(best.normed_embedding @ main.normed_embedding) >= SAME_PERSON_MIN_COSINE:
-            faces.append(best)
+            faces.append(bare_forehead(frame, best))
         else:
             left_out.append(os.path.basename(path))
     mean = np.mean([f.normed_embedding for f in faces], axis=0)

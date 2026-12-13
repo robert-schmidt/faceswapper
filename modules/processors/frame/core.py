@@ -149,6 +149,8 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     for fp in frame_processors:
         if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
             fp.PREVIOUS_FRAME_RESULT = None
+        if hasattr(fp, 'forget_faces'):
+            fp.forget_faces()
 
     # --- Video metadata ---
     try:
@@ -235,6 +237,8 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
             for fp in frame_processors:
                 if hasattr(fp, 'PREVIOUS_FRAME_RESULT'):
                     fp.PREVIOUS_FRAME_RESULT = None
+                if hasattr(fp, 'forget_faces'):
+                    fp.forget_faces()
 
         success = _run_pipe_pipeline(
             target_path, temp_output_path, fps,
