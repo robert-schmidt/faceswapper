@@ -376,6 +376,7 @@ class WindowTest(unittest.TestCase):
         main._camera_indices = [0]
         main.cb_camera.clear()
         main.cb_camera.addItem("Camera 0")
+        main.cb_camera.setEnabled(True)  # the window switches the menu off on a machine without a camera
         return main
 
     def test_the_default_is_this_computer_and_nothing_is_paid(self):
