@@ -1,0 +1,35 @@
+name: app
+
+# The desktop app on a clean Windows and a clean Mac machine: it installs uv, Python and the packages by itself,
+# downloads the models, starts the real engine and quits (app/test/e2e.mjs). No camera is opened.
+on:
+  push:
+    paths: ["app/**", "modules/**", "run.py", "requirements*.txt", ".github/workflows/app.yml"]
+  workflow_dispatch:
+
+jobs:
+  clean-machine:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v6  # only to build the insightface wheel; the app fetches its own uv
+      - name: Install the app's packages
+        working-directory: app
+        run: npm ci
+      - name: Build the insightface wheel
+        working-directory: app
+        run: npm run wheel
+      - name: The app installs what it needs and starts its engine
+        working-directory: app
+        env:
+          FACESWAPPER_APP_E2E_SMOKE: "1"
+        run: npm test

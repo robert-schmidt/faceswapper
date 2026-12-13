@@ -52,14 +52,10 @@ def setUpModule():
     # The watcher of the app's presence would read the test runner's own input.
     with patch.object(engine, "_until_the_app_is_gone", lambda: None):
         _DOOR = engine.open_door()
-    with patch.object(ui, "load_switch_states"):
+    # One camera, whatever the test machine has: the window asks once and keeps the answer, also when a reset rebuilds it.
+    with patch.object(ui, "load_switch_states"), patch.object(ui, "get_available_cameras", return_value=([0], ["Camera 0"])):
         modules.globals.map_faces = True  # as saved by the window: its face chooser cannot be shown by the app
         ui.init(lambda: None, lambda *a, **k: None, "en")
-    main = ui._MAIN
-    main._camera_indices = [0]  # the test machine has none
-    main.cb_camera.clear()
-    main.cb_camera.addItem("Camera 0")
-    main.btn_live.setEnabled(True)
     engine.attach()
 
 

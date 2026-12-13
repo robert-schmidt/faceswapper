@@ -5,6 +5,8 @@
 // It needs the clip, the photo and a set-up checkout (../venv, as the README says), and says so when one is missing.
 // With FACESWAPPER_APP_E2E_INSTALL=1 it also installs for real, as on a computer with nothing set up: it downloads
 // about 700 MB into a temp folder (deleted afterwards) and swaps a face with what it installed. Needs wheels/ (npm run wheel).
+// With FACESWAPPER_APP_E2E_SMOKE=1 (the "app" workflow: a clean Windows and a clean Mac machine) it needs no clip, no photo and
+// no checkout's venv: the app installs everything, downloads the models, starts the real engine, and quits. No camera is opened.
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -15,8 +17,9 @@ const here = import.meta.dirname;
 const [clip, face] = process.argv.slice(2).map((p) => path.resolve(p));
 const python = path.join(here, '../../venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const wheels = path.join(here, '../wheels');
+const smoke = !!process.env.FACESWAPPER_APP_E2E_SMOKE;
 const missing = [[clip, 'a clip (first argument)'], [face, 'a face photo (second argument)'], [python, "the checkout's venv"], [wheels, 'wheels/ (npm run wheel)']]
-  .filter(([p]) => !p || !fs.existsSync(p)).map(([, what]) => what);
+  .slice(smoke ? 3 : 0).filter(([p]) => !p || !fs.existsSync(p)).map(([, what]) => what);
 if (missing.length) {  // not a pass: nothing was tested
   console.log(`e2e NOT RUN. Missing: ${missing.join(', ')}.\nUsage: npm test -- <clip.mp4 of one person facing the camera> <face photo>`);
   process.exit(1);
@@ -27,9 +30,9 @@ const shots = process.env.FACESWAPPER_APP_SHOTS || path.join(tmp, 'shots');
 fs.mkdirSync(shots, { recursive: true });
 const env = (name, more = {}) => {
   const e = { ...process.env, FACESWAPPER_APP_DATA: path.join(tmp, name), FACESWAPPER_APP_DRIVE: path.join(here, 'drive.js'), FACESWAPPER_APP_HIDE: '1',
-    FACESWAPPER_APP_SHOTS: shots, FACESWAPPER_APP_FACE: face, FACESWAPPER_APP_SCENARIO: name,
-    FACESWAPPER_APP_ENGINE: JSON.stringify([path.join(here, 'engine_with_clip.py'), clip]),
+    FACESWAPPER_APP_SHOTS: shots, FACESWAPPER_APP_SCENARIO: name,
     PYTHON_KEYRING_BACKEND: 'keyring.backends.null.Keyring', ...more };  // the engine never opens this computer's keychain
+  if (!smoke) Object.assign(e, { FACESWAPPER_APP_FACE: face, FACESWAPPER_APP_ENGINE: JSON.stringify([path.join(here, 'engine_with_clip.py'), clip]) });
   delete e.REACTOR_API_KEY;  // never a real key in this test
   return e;
 };
@@ -38,12 +41,26 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const gone = async (pid, ms) => { for (const t = Date.now(); Date.now() - t < ms;) { if (!alive(pid)) return true; await new Promise((r) => setTimeout(r, 250)); } return !alive(pid); };
 // the test's app-data folders (up to 2 GB after an install) go when it ends; the screenshots stay
 const tidy = () => {
-  for (const name of ['use', 'early', 'crash', 'fresh', 'install']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+  for (const name of ['use', 'early', 'crash', 'fresh', 'install', 'smoke']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
   try { fs.rmdirSync(tmp); } catch { /* it holds the screenshots or the kept install */ }
 };
 // the copies of the models onnxruntime keeps in the temp folder on a Mac, by the engine that made them
 const left = (pid) => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('onnxruntime-') && f.includes(`-${pid}-`));
 const fail = (why, err = '') => { console.log(`e2e FAILED: ${why}`); if (err) console.log(err.split('\n').slice(-15).join('\n')); tidy(); process.exit(1); };
+
+// 0. on a clean machine: the app installs everything by itself, the real engine starts on it, the app quits and the engine with it
+if (smoke) {
+  const s = spawnSync(electron, [path.join(here, '..')], { env: env('smoke', { FACESWAPPER_APP_NO_CHECKOUT: '1' }), encoding: 'utf8', timeout: 2400000 });
+  console.log(said(s.stdout));
+  if (s.status !== 0) fail(`the app on a clean machine (exit ${s.status}${s.error ? `, ${s.error.message}` : ''})`, `${s.stdout || ''}\n${s.stderr || ''}`);
+  const engine = +(/e2e engine pid (\d+)/.exec(s.stdout) || [])[1];
+  if (!engine || !(await gone(engine, 60000))) fail(`the engine (${engine}) is still running after the app quit`);
+  if (left(engine).length) fail(`the engine left ${left(engine).length} model copies in the temp folder`);
+  console.log('e2e ✓ after the app quit the engine is gone');
+  tidy();
+  console.log('e2e ok (a clean machine)');
+  process.exit(0);
+}
 
 // 1. a whole session: three steps, the live picture, options, a paid start refused, stop, quit
 let r = spawnSync(electron, [path.join(here, '..')], { env: env('use'), encoding: 'utf8', timeout: 600000 });

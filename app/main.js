@@ -117,7 +117,9 @@ async function fetchUv() {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.mkdirSync(tmp, { recursive: true });
     fs.writeFileSync(packed, file);
-    const unpacked = await run('tar', WIN ? ['-xf', packed, '-C', tmp] : ['-xzf', packed, '-C', tmp, '--strip-components', '1']);
+    // Windows' own tar (it reads zip files), by its full path: the tar that comes with Git, if it is first on the PATH, does not
+    const unpacked = WIN ? await run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', packed, '-C', tmp])
+      : await run('tar', ['-xzf', packed, '-C', tmp, '--strip-components', '1']);
     if (!unpacked.ok) return unpacked;
     fs.rmSync(packed);
     fs.rmSync(uvDir(), { recursive: true, force: true });

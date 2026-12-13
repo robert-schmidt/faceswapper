@@ -40,14 +40,15 @@ module.exports = async (win, app, asked, the) => {
       return app.exit(0);
     }
 
-    if (scenario === 'install') {  // a computer with nothing set up: the Setup button installs everything, then the engine starts by itself
+    if (scenario === 'install' || scenario === 'smoke') {  // a computer with nothing set up: the Setup button installs everything, then the engine starts by itself
       await until('the setup sheet', `document.querySelector('#sheet [data-act=setup]')`);
       const began = Date.now();
       await click('[data-act=setup]');
       await until('the installing', `S.a.working && /Installing/.test(document.querySelector('#sheet').textContent)`);
-      await until('the first lines', `S.log.length > 3`, 120000);
+      await until('the first lines', `S.log.length > 3 || !S.a.working`, 120000);
       await shot('i1-installing');
       await until('the install', `!S.a.working`, 1500000);
+      if (!(await js(`return S.a.setup.ready`))) console.log('e2e the install said:\ne2e   ' + (await js(`return S.log.slice(-25).join('\\ne2e   ')`)));
       ok(await js(`return S.a.setup.ready`), `the Setup button installed Python and the packages in ${Math.round((Date.now() - began) / 1000)} s: ${await text('#toast')}`);
       ok(/[\\/]env[\\/]/.test(the.engine()?.child.spawnfile || ''), 'and the engine started by itself, on the Python the app installed');
     }
@@ -63,8 +64,16 @@ module.exports = async (win, app, asked, the) => {
     }
     await shot('1-loading');
     const began = Date.now();
-    await until('the engine', `S.phase === 'ready'`, 180000);
+    await until('the engine', `S.phase === 'ready' || S.phase === 'stopped'`, scenario === 'smoke' ? 1500000 : 180000);  // a first start downloads the models, about 1 GB
+    if (await js(`return S.phase`) !== 'ready') throw new Error(`the engine stopped: ${the.engine()?.ended}`);
     console.log(`e2e engine pid ${the.engine().child.pid}, ready after ${Math.round((Date.now() - began) / 1000)} s`);
+    if (scenario === 'smoke') {  // a clean machine and the real program, no clip: what it installed runs, and says on what
+      const hardware = await js(`return S.a.s.hardware`);
+      ok(/Face swap model: \S+ on \S+/.test(hardware) && (await js(`return S.a.s.version`)), `the engine the app installed is running. ${hardware}`);
+      ok(await js(`return document.querySelectorAll('#steps .step').length === 3 && !!document.querySelector('#camera')`), 'and the window shows the three steps');
+      console.log('e2e ok');
+      return app.quit();
+    }
     ok(await js(`return document.querySelectorAll('#steps .step').length === 3 && document.querySelector('#more').hidden`), 'a webcam user sees three steps and nothing else to choose');
     ok((await text('#camera')).includes('Test camera') && /Choose a face photo to begin/.test(await text('#idle h1')), 'the camera is listed and the first thing asked for is a face photo');
 
