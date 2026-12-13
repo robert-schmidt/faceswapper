@@ -291,6 +291,16 @@ class OcclusionAlphaTest(unittest.TestCase):
         self.assertGreater(int(alpha[28:39, 72:86].min()), 250)  # the mark and around it: swapped
         self.assertTrue((alpha[75:100, 50:80] == 0).all())   # the cup: original
 
+    def test_a_model_value_a_hair_under_zero_stays_original(self):
+        """Rounded to -1 and stored as 8 bits it would be 255: the new face over everything outside the face."""
+        model_mask = np.full((256, 256), -0.003, dtype=np.float32)
+        model_mask[40:216, 40:216] = 1.0
+
+        alpha = self._alpha(model_mask)
+
+        self.assertEqual(int(alpha[:15].max()), 0)
+        self.assertGreater(int(alpha[64, 64]), 250)
+
     def test_an_island_near_the_size_limit_is_closed_in_part(self):
         """Cut off at one size, an island that size was swapped in one frame and
         the person's own skin in the next."""

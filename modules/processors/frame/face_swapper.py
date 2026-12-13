@@ -932,7 +932,8 @@ def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarr
     tight = np.minimum(feather(mask, OCCLUDER_MIDDLE_FEATHER),
                        feather(contour, OCCLUDER_MIDDLE_FEATHER, sideways=OCCLUDER_CONTOUR_FEATHER))
     alpha = middle * tight + (1.0 - middle) * alpha
-    alpha = np.rint(np.minimum(mask, alpha) * 255.0).astype(np.uint8)
+    # Clipped: a model value a hair under 0 would round to -1, which as 8 bits is 255.
+    alpha = np.rint(np.clip(np.minimum(mask, alpha), 0.0, 1.0) * 255.0).astype(np.uint8)
     if size != 128:
         alpha = cv2.resize(alpha, (size, size), interpolation=cv2.INTER_LINEAR)
     return alpha
