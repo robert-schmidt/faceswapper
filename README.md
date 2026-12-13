@@ -41,7 +41,7 @@ Both run the same program, the same models and the same options. Pick one; they 
 | What you see | One window: the three steps, your picture, the options | A small window with the three steps, and a second one with the picture |
 | Installing | The app does it, from its Setup page | You type the commands below into a terminal |
 | Runs on | Mac with Apple silicon and macOS 14 or later; Windows 10 or 11, 64-bit | Mac with Apple silicon; Windows 10 or 11 |
-| Get it | No download yet: run it from a clone, see [Development](#development) | `git clone`, see [The Python window](#the-python-window) |
+| Get it | Download it from the [latest release](https://github.com/robert-schmidt/faceswapper/releases/latest) | `git clone`, see [The Python window](#the-python-window) |
 | Settings | In the app's own folder | `switch_states.json` in the `faceswapper` folder |
 
 ## The desktop app
@@ -61,7 +61,7 @@ For people who would rather not type commands. The three steps are on the left, 
 </tr>
 </table>
 
-**Download:** there is none yet, because no release has been published. Until there is one, run it from a clone of this repository: `npm start` in its `app` folder, see [Development](#development). A release will carry a `.dmg` for Macs with Apple silicon (macOS 14 or later; Intel Macs are not supported) and a setup `.exe` for 64-bit Windows 10 or 11. The Windows installer is not code-signed, so SmartScreen asks once: **More info**, then **Run anyway**.
+**Download:** the [latest release](https://github.com/robert-schmidt/faceswapper/releases/latest) has a `.dmg` for Macs with Apple silicon (macOS 14 or later; Intel Macs are not supported), signed and notarized, and a setup `.exe` for 64-bit Windows 10 or 11. The Windows installer is not code-signed, so your browser and then Windows (SmartScreen) may warn: keep the file, then click **More info** and **Run anyway**. On a Mac, open the `.dmg`, drag faceswapper into Applications and open it from there. The other files of a release are for the app's own updates.
 
 ### First start
 
@@ -91,11 +91,11 @@ An installed app keeps its Python and packages, the models and your settings in 
 - Mac: `~/Library/Application Support/faceswapper`
 - Windows: `%APPDATA%\faceswapper`
 
-A Reactor key, if you use a cloud model, is in the system keychain and not in that folder. To remove faceswapper completely, first click **Forget the saved key** if you saved a Reactor key. Then remove the app (on Windows under **Installed apps**, or **Apps & features** on Windows 10; on a Mac from the Applications folder) and delete that folder.
+A Reactor key, if you use a cloud model, is in the system keychain and not in that folder. To remove faceswapper completely, first click **Forget the saved key** if you saved a Reactor key. Then remove the app (on Windows under **Installed apps**, or **Apps & features** on Windows 10; on a Mac from the Applications folder) and delete that folder, and the folder `faceswapper-app-updater` in `~/Library/Caches` (Mac) or `%LOCALAPPDATA%` (Windows) if it is there.
 
 ### Updates
 
-An app installed from a release looks for a newer release of this repository when it starts, downloads it in the background, and **About** then offers **Restart to update**. On a Mac the app has to be in the Applications folder for that; About says so when it is not. This has not been tested yet: there is no release to update from.
+An app installed from a release looks for a newer release of this repository when it starts, downloads it in the background, and **About** then offers **Restart to update**. On a Mac the app has to be in the Applications folder for that; About says so when it is not. This has not been tested yet: 0.1.0 is the first release, so there has been nothing to update to.
 
 ### What is different from the Python window
 
@@ -107,9 +107,9 @@ An app installed from a release looks for a newer release of this repository whe
 ### What has been tested
 
 - **On a Mac (M2 Max)**, with a video clip standing in for the camera: the three steps, the live picture and that a face in it really is swapped, options changed while it runs, Stop, a paid start refused, quitting, the app killed with the webcam on, and a real install into an empty folder followed by a face swap on what it installed.
-- **A build signed with a Developer ID certificate**, with macOS's hardened runtime: it starts, its engine loads the models from the app's own folder, and it quits cleanly. No camera was used.
+- **The released Mac build**, signed and notarized, with macOS's hardened runtime: it starts, its engine downloads and loads the models into the app's own folder, and it quits cleanly. Its install steps were run by hand for this, and no camera was used.
 - **On GitHub's clean Mac and Windows machines**, on every change to the app: Setup installs Python and the packages, the engine starts on them and loads the models, the app quits and the engine with it (`.github/workflows/app.yml`).
-- **Not tested yet:** a real camera through the app, and so the question macOS asks about the camera; a person using it on a real Windows PC; an NVIDIA card; a cloud model with a real Reactor account; a notarized build opened on another Mac; updating itself.
+- **Not tested yet:** a real camera through the app, and so the question macOS asks about the camera; a person using it on a real Windows PC; an NVIDIA card; a cloud model with a real Reactor account; the downloaded app on another Mac; the Windows installer itself (it is built on a Mac, and what GitHub's Windows machine runs is the app from this folder, not the installer); updating itself.
 
 ## The Python window
 
@@ -264,7 +264,7 @@ Prices are Reactor's on 13 December 2026 and are fixed in the app (`modules/clou
 
 ## What changed
 
-- **Desktop app 0.1.0** (new, no release yet): see [The desktop app](#the-desktop-app). It changes nothing in how the face is drawn.
+- **Desktop app 0.1.0** (new): see [The desktop app](#the-desktop-app). It changes nothing in how the face is drawn.
 - **2026.12**: the window is three steps, with everything else under **More options**. The face is drawn the same; it now stays on a moving head, and a slow computer shows a smooth picture (Smooth mode, Automatic) instead of a few pictures a second. What the app picks for your computer by its speed (a second mask model, 256-pixel drawing in live video) is picked once and kept, where it used to be measured again at every start and could come out differently. For a new install the picture size starts at 1280 x 720. New and off unless you choose it: a **Cloud model** card under **More options**. **Fix Blueish Cam** is gone (it did nothing in live video); **Destroy** is gone (close the window). Some names are plainer: **Live** is **Start webcam**, **Virtual camera** is **Show it in Zoom, Meet, Teams**, **Occlusion Mask** is **Keep hands and objects in front of the face**, **Async swap** is **Smooth mode**, **Swap model** is **Face model**, **Face Enhancer** is **Extra face detail**, **Resolution** is **Picture size**, **Det size** is **Face search size**, **Transparency** is **Swap strength**. The mouse wheel no longer changes a menu or slider it happens to pass over.
 
 ## How fast is it?
@@ -284,7 +284,7 @@ Under the three steps the window shows (the desktop app shows it under the pictu
 The `DLC_...` settings named below are for the Python window (the desktop app sees them only when it is started from a terminal where they are set).
 
 - **The desktop app says "The engine is not running"**: the page shows the last lines the program wrote, which usually name the reason. **Setup** has a button to start it again; include those lines when you report a problem.
-- **The desktop app on Windows: "Windows protected your PC"**: the installer is not code-signed. Click **More info**, then **Run anyway**.
+- **The desktop app on Windows: the browser says the file "isn't commonly downloaded", or "Windows protected your PC"**: the installer is not code-signed. Keep the file, then click **More info** and **Run anyway**.
 - **Windows: `pip install` stops at insightface with "Microsoft Visual C++ 14.0 or greater is required"**: the Build Tools did not finish installing. Run the last `winget` line again, open a new PowerShell window, and repeat the `pip install` line. If it still stops there: open **Visual Studio Installer** from the Start menu, click **Modify** next to Build Tools 2022, tick **Desktop development with C++**, click **Modify**, wait for it to finish, then repeat the `pip install` line in a new PowerShell window.
 - **Windows: "ffmpeg is not installed" or "git is not recognized"**: open a new PowerShell window; the one used for `winget` does not see the new programs.
 - **"'Show it in Zoom, Meet, Teams' is not working (no virtual camera)"**: OBS is not installed, the one-time step above was skipped, or OBS is running its own virtual camera. Fix that, then switch **Show it in Zoom, Meet, Teams** off and on.
