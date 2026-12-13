@@ -1,0 +1,16 @@
+{
+  "links": {
+    "repo": "https://github.com/robert-schmidt/faceswapper",
+    "readme": "https://github.com/robert-schmidt/faceswapper#readme",
+    "licence": "https://github.com/robert-schmidt/faceswapper/blob/main/LICENSE",
+    "issues": "https://github.com/robert-schmidt/faceswapper/issues",
+    "releases": "https://github.com/robert-schmidt/faceswapper/releases/latest",
+    "original": "https://github.com/hacksider/Deep-Live-Cam",
+    "reactor": "https://reactor.inc/dashboard",
+    "uv": "https://docs.astral.sh/uv/getting-started/installation/",
+    "brew": "https://brew.sh",
+    "ffmpeg": "https://ffmpeg.org/download.html",
+    "obs": "https://obsproject.com/download",
+    "electron": "https://www.electronjs.org"
+  }
+}

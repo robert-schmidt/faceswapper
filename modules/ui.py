@@ -245,6 +245,8 @@ _APP: Optional[QApplication] = None
 _MAIN: Optional["MainWindow"] = None
 _PREVIEW: Optional["PreviewWindow"] = None
 _WEBCAM_PREVIEW: Optional["WebcamPreviewWindow"] = None
+# Given each live picture in place of the preview window, when set (modules.engine: the desktop app shows it).
+FRAME_SINK: Optional[Callable] = None
 # How long to wait quietly for a live-preview worker to notice the stop flag
 # before saying so. Shutdown then keeps waiting: it has to finish.
 WORKER_SHUTDOWN_GRACE_MS = 30000
@@ -705,6 +707,8 @@ def build_label() -> str:
     label = modules.metadata.version
     try:
         root = os.path.dirname(modules.globals.ROOT_DIR)
+        if not os.path.exists(os.path.join(root, ".git")):
+            return label  # not a checkout: git is not asked (on a Mac without it, asking opens an install dialog)
         commit = subprocess.run(
             ["git", "-C", root, "log", "-1", "--format=%cd %h", "--date=short"],
             capture_output=True, text=True, timeout=3,
@@ -1378,7 +1382,6 @@ class MainWindow(QMainWindow):
         self._status_label.setText(text)
 
     def _on_select_source(self) -> None:
-        global _RECENT_SOURCE_DIR
         if _PREVIEW is not None:
             _PREVIEW.hide()
         # Several photos of one person (front, turned left and right) may be
@@ -1388,12 +1391,17 @@ class MainWindow(QMainWindow):
             _RECENT_SOURCE_DIR or "",
             _IMAGE_FILE_FILTER,
         )
+        self.choose_source(paths)
+
+    def choose_source(self, paths: List[str]) -> None:
+        """The face photo(s) to wear; what '1. Choose face photo' does with its dialog's answer."""
+        global _RECENT_SOURCE_DIR
         images = [p for p in paths if is_image(p)]
         if images:
             path = images[0]
             thumb = _thumbnail(path)
             if thumb is None:  # e.g. a download that was cut off: the photo chosen before stays
-                self.set_status(_("That photo could not be opened. Choose another one."))
+                _emit_status(_("That photo could not be opened. Choose another one."))
                 return
             modules.globals.source_path = path
             modules.globals.source_paths = images
@@ -1402,7 +1410,7 @@ class MainWindow(QMainWindow):
             self.source_label.setText("")
             save_switch_states()  # remembered for the next start
             if len(images) > 1:
-                self.set_status(_("{n} source photos: their faces are averaged into one.").format(n=len(images)))
+                _emit_status(_("{n} source photos: their faces are averaged into one.").format(n=len(images)))
             if _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible() and _WEBCAM_PREVIEW.cloud_model:
                 # The cloud model got its photo when it started.
                 update_status("Used from the next start: close the preview window, then click Start webcam.")
@@ -1414,7 +1422,6 @@ class MainWindow(QMainWindow):
             self.source_label.setText(_("Face photo"))
 
     def _on_select_target(self) -> None:
-        global _RECENT_TARGET_DIR
         if _PREVIEW is not None:
             _PREVIEW.hide()
         path, _filter = QFileDialog.getOpenFileName(
@@ -1422,12 +1429,17 @@ class MainWindow(QMainWindow):
             _RECENT_TARGET_DIR or "",
             _MEDIA_FILE_FILTER,
         )
+        self.choose_target(path)
+
+    def choose_target(self, path: str) -> None:
+        """The photo or video to swap a face in; what 'Choose photo or video' does with its dialog's answer."""
+        global _RECENT_TARGET_DIR
         if not path:
             return
         if is_image(path) or is_video(path):
             thumb = _thumbnail(path)
             if thumb is None and is_image(path):
-                self.set_status(_("That photo could not be opened. Choose another one."))
+                _emit_status(_("That photo could not be opened. Choose another one."))
                 return
             modules.globals.target_path = path
             _RECENT_TARGET_DIR = os.path.dirname(path)
@@ -1598,7 +1610,6 @@ class MainWindow(QMainWindow):
             w.setEnabled(not busy and getattr(self, "_enabled_before", {}).get(w, True))
 
     def _select_output_and_start(self) -> None:
-        global _RECENT_OUTPUT_DIR
         if is_image(modules.globals.target_path):
             path, _f = QFileDialog.getSaveFileName(
                 self, _("save image output file"),
@@ -1613,6 +1624,11 @@ class MainWindow(QMainWindow):
             )
         else:
             return
+        self.save_to(path)
+
+    def save_to(self, path: str) -> None:
+        """Swaps the chosen file into ``path``, in the background."""
+        global _RECENT_OUTPUT_DIR
         if path:
             modules.globals.output_path = path
             _RECENT_OUTPUT_DIR = os.path.dirname(path)
@@ -2271,6 +2287,9 @@ class WebcamPreviewWindow(QWidget):
         try:
             bgr_frame = self._processed_queue.get_nowait()
         except queue.Empty:
+            return
+        if FRAME_SINK is not None:
+            FRAME_SINK(bgr_frame)
             return
         # In the screen's own pixels: sized in points, a Retina or 150%-scaled
         # screen stretched the picture to twice the pixels and showed it soft.

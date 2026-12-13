@@ -166,6 +166,36 @@ An update does not change how the swapped face is drawn (the model, the mask, th
 
 - **2026.12**: the window is three steps, with everything else under **More options**. The face is drawn the same; it now stays on a moving head, and a slow computer shows a smooth picture (Smooth mode, Automatic) instead of a few pictures a second. What the app picks for your computer by its speed (a second mask model, 256-pixel drawing in live video) is picked once and kept, where it used to be measured again at every start and could come out differently. For a new install the picture size starts at 1280 x 720. New and off unless you choose it: a **Cloud model** card under **More options**. **Fix Blueish Cam** is gone (it did nothing in live video); **Destroy** is gone (close the window). Some names are plainer: **Live** is **Start webcam**, **Virtual camera** is **Show it in Zoom, Meet, Teams**, **Occlusion Mask** is **Keep hands and objects in front of the face**, **Async swap** is **Smooth mode**, **Swap model** is **Face model**, **Face Enhancer** is **Extra face detail**, **Resolution** is **Picture size**, **Det size** is **Face search size**, **Transparency** is **Swap strength**. The mouse wheel no longer changes a menu or slider it happens to pass over.
 
+## Desktop app (new, not released yet)
+
+The folder `app/` holds a desktop app for faceswapper: the three steps on the left, your picture in the middle, **More options** on the right, and a **Stop** button where the preview window used to be closed. It is the same program underneath, with the same options; it keeps its own copy of the settings, in the app's folder (Setup shows where). There is no download yet; until there is one, it runs from this folder. `python run.py` works as before.
+
+```bash
+cd faceswapper/app
+npm install
+npm start
+```
+
+That needs [Node.js](https://nodejs.org) 22 or newer. If you installed faceswapper as in step 1, the app uses that installation. If not, it installs what it needs by itself, after one more line, which needs [uv](https://docs.astral.sh/uv/) and is only needed when running from this folder (a built app carries the result):
+
+```bash
+npm run wheel
+```
+
+- **Setup, Install** downloads [uv](https://docs.astral.sh/uv/) (one fixed version, checked against its published checksum), Python 3.12 and the packages into the app's own folder: about 700 MB to download and 2 GB on disk on a Mac (measured). On Windows it has not been run yet; the files it lists come to about 700 MB, or about 2.4 GB on a PC with an NVIDIA card. Every step is shown before anything runs, and nothing else on the computer is changed.
+- You do not need Homebrew, Python, or (on Windows) the C++ Build Tools for this. The one package that needed a compiler, insightface, is installed without the single compiled file it has, which faceswapper does not use.
+- ffmpeg (only for video files) and OBS (for the virtual camera) are still separate programs. Setup shows whether they are there and can install them with Homebrew or winget, again showing the command first.
+
+What else is different from the window `python run.py` opens:
+
+- A start with a **cloud model** asks first, with the price a minute and the most that start can cost.
+- When the app quits, or dies, the program behind it stops by itself: the camera is let go and a paid cloud session is ended.
+- **A different face for each person** is not offered (it needs a window of its own).
+
+**What has been tested:** on a Mac (M2 Max), the whole of it with a video clip standing in for the camera: the three steps, the live picture, options changed while it runs, Stop, a paid start refused, quitting, the app killed with the webcam on, and a real install into an empty folder followed by a face swap on what it installed. The test is `npm test -- <a clip of one person facing the camera> <a face photo>` in `app/`, with `FACESWAPPER_APP_E2E_INSTALL=1` in front for the install part (see `app/test/e2e.mjs`). **Not tested yet:** anything on Windows (only the Python side's tests run there); a real camera through the app, and so the question macOS asks about the camera; a cloud model with a real Reactor account; a signed, installable build (`npm run dist` has not been run); updating itself.
+
+How it works, for the curious: `app/main.js` starts `python run.py --engine`. `modules/engine.py` then runs the usual window without a screen and answers the app on this computer only (127.0.0.1, behind a random word made at each start). Every click in the app is a click on that hidden window, so the labels, the checks, the costs and the settings file are the window's own. `npm run dist` builds the installers into `app/dist`; a Mac build has to be signed and notarized before anyone else can open it.
+
 ## How fast is it?
 
 | Computer | Speed with the occlusion mask on |

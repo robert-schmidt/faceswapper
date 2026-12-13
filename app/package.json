@@ -1,0 +1,114 @@
+{
+  "name": "faceswapper-app",
+  "productName": "faceswapper",
+  "version": "0.1.0",
+  "description": "faceswapper for the desktop: choose a face photo, pick your camera, start. A window onto the Python program in this repository.",
+  "author": "Robert Schmidt",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/robert-schmidt/faceswapper",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/e2e.mjs",
+    "wheel": "node build/wheel.mjs",
+    "dist": "node build/wheel.mjs && electron-builder --publish never"
+  },
+  "devDependencies": {
+    "electron": "44.5.1",
+    "electron-builder": "26.15.3"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "build": {
+    "appId": "dev.robertschmidt.faceswapper",
+    "productName": "faceswapper",
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "app.css",
+      "app.js",
+      "about.json"
+    ],
+    "extraResources": [
+      {
+        "from": "..",
+        "to": "engine",
+        "filter": [
+          "run.py",
+          "requirements*.txt",
+          "LICENSE",
+          "modules/**/*",
+          "locales/**/*",
+          "models/instructions.txt",
+          "!**/__pycache__${/*}",
+          "!**/*.{pyc,pyo}",
+          "!**/.*",
+          "!**/*.orig"
+        ]
+      },
+      {
+        "from": "wheels",
+        "to": "engine/wheels",
+        "filter": [
+          "*.whl"
+        ]
+      }
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "mac": {
+      "category": "public.app-category.video",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSCameraUsageDescription": "faceswapper shows your camera's picture with another face on it."
+      },
+      "minimumSystemVersion": "14.0"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "verifyUpdateCodeSignature": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "artifactName": "faceswapper-${version}-${os}-${arch}.${ext}",
+    "publish": {
+      "provider": "github",
+      "owner": "robert-schmidt",
+      "repo": "faceswapper"
+    }
+  }
+}

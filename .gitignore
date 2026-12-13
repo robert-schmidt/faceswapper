@@ -30,3 +30,7 @@ install.bat
 /.claude
 *.bat
 switch_states.json.tmp
+app/node_modules/
+app/dist/
+!app/build/icon.png
+app/wheels/

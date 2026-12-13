@@ -61,6 +61,7 @@ def parse_args() -> None:
     program.add_argument('--execution-threads', help='number of execution threads', dest='execution_threads', type=int, default=None)
     program.add_argument('--det-size', help='face detection input size (160, 320, or 640)', dest='det_size', type=int, default=modules.globals.DEFAULT_DET_SIZE, choices=[160, 320, 640])
     program.add_argument('-v', '--version', action='version', version=f'{modules.metadata.name} {modules.metadata.version}')
+    program.add_argument('--engine', help=argparse.SUPPRESS, dest='engine', action='store_true', default=False)  # the desktop app (app/) starts this
 
     # register deprecated args
     program.add_argument('-f', '--face', help=argparse.SUPPRESS, dest='source_path_deprecated')
@@ -76,6 +77,7 @@ def parse_args() -> None:
     modules.globals.output_path = normalize_output_path(modules.globals.source_path, modules.globals.target_path, args.output_path)
     modules.globals.frame_processors = args.frame_processor
     modules.globals.headless = modules.globals.source_path or args.target_path or args.output_path
+    modules.globals.engine = args.engine and not modules.globals.headless
     modules.globals.keep_fps = args.keep_fps
     modules.globals.keep_audio = args.keep_audio
     modules.globals.keep_frames = args.keep_frames
@@ -209,7 +211,7 @@ def pre_check() -> bool:
     if sys.version_info < (3, 9):
         update_status('Python version is not supported - please upgrade to 3.9 or higher.')
         return False
-    if not shutil.which('ffmpeg'):
+    if not shutil.which('ffmpeg') and not modules.globals.engine:  # the app's webcam needs none, and it says so for video files
         update_status('ffmpeg is not installed.')
         return False
     return True
@@ -389,6 +391,9 @@ def destroy(to_quit=True) -> None:
 
 def run() -> None:
     parse_args()
+    if modules.globals.engine:
+        from modules import engine
+        engine.open_door()  # the app is answered "still loading" while the models download and load below
     if not modules.globals.headless:
         ui.load_switch_states()  # the window's saved Swap model and mask are what downloads and loads
     # Exit code 1 on a failed check, so run-cuda.bat keeps its window open and the message can be read.
@@ -406,4 +411,6 @@ def run() -> None:
     else:
         preload_models()
         window = ui.init(start, destroy, modules.globals.lang)
+        if modules.globals.engine:
+            engine.attach()
         window.mainloop()

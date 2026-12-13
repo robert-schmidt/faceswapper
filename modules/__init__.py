@@ -1,6 +1,18 @@
+import importlib.util
 import os
+import sys
+import types
+
 import cv2
 import numpy as np
+
+# insightface has one compiled file. It draws 3D face meshes, which nothing here uses, yet every `import insightface`
+# loads it. The desktop app installs insightface without it, so that nobody needs a compiler (app/build/wheel.mjs);
+# where the file is missing an empty module stands in for it.
+_found = importlib.util.find_spec("insightface")  # looked up, not imported
+_cython = os.path.join(os.path.dirname(_found.origin), "thirdparty", "face3d", "mesh", "cython") if _found and _found.origin else ""
+if os.path.isdir(_cython) and not any(name.endswith((".so", ".pyd")) for name in os.listdir(_cython)):
+    sys.modules["insightface.thirdparty.face3d.mesh.cython.mesh_core_cython"] = types.ModuleType("mesh_core_cython")
 
 
 # Utility function to support unicode characters in file paths for reading.
