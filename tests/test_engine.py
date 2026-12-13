@@ -245,7 +245,7 @@ class EngineTest(unittest.TestCase):
         main, state = ui._MAIN, _ask("state")[1]
         mask = _option(state, "sw_occlusion")
         self.assertEqual((mask["kind"], mask["label"], mask["card"]),
-                         ("switch", main.sw_occlusion._checkbox.text(), "Webcam picture"))
+                         ("switch", main.sw_occlusion._checkbox.text(), "Face and picture"))
         self.assertIn("Leave on", mask["help"])
         smooth = _option(state, "cb_smooth")
         self.assertEqual((smooth["choices"], smooth["value"], smooth["label"]),
@@ -256,6 +256,48 @@ class EngineTest(unittest.TestCase):
         # "A different face for each person" needs a chooser window: not offered, and off though it was saved on.
         self.assertNotIn("sw_map_faces", [option["name"] for option in state["options"]])
         self.assertFalse(modules.globals.map_faces)
+
+    def test_the_model_and_what_a_cloud_model_does_not_use(self):
+        self.addCleanup(lambda: _call("reset"))
+        state = _ask("state")[1]
+        # The card "Model", in its order; and what the app's line under the three steps is made of.
+        self.assertEqual([(o["name"], o["card"]) for o in state["options"] if o["card"] == "Model"],
+                         [("cb_cloud", "Model"), ("cb_swap_model", "Model"), ("cb_cloud_minutes", "Model")])
+        face = _option(state, "cb_swap_model")
+        self.assertEqual((face["choices"][face["value"]], state["cloud"]["model"]), ("Auto", ""))
+        self.assertIn("inswapper_128", face["help"])
+        self.assertEqual(state["notes"], {})  # the swap is on this computer: every card is used
+        self.assertTrue(_option(state, "cb_smooth")["enabled"] and _option(state, "sw_show_fps")["enabled"])
+
+        state = _call("set", name="cb_cloud", value=1)[1]
+        model = state["cloud"]["model"]
+        self.assertTrue(model)
+        self.assertEqual((state["cloud"]["name"], state["cloud"]["per_minute"]),
+                         (cloud.MODELS[model]["name"], cloud.per_minute(model)))
+        self.assertFalse(_option(state, "cb_smooth")["enabled"] or _option(state, "sw_show_fps")["enabled"])
+        for name in ("cb_camera", "sw_virtual_camera", "sw_mirror", "cb_resolution", "sw_occlusion", "s_sharpness",
+                     "sw_keep_fps", "cb_cloud", "cb_cloud_minutes"):
+            self.assertTrue(_option(state, name)["enabled"], name)
+        picture, tuning = _option(state, "sw_mirror")["card"], _option(state, "s_sharpness")["card"]
+        self.assertEqual(set(state["notes"]), {picture, tuning})
+        self.assertTrue(all("cloud model" in note for note in state["notes"].values()))
+        self.assertEqual(_call("set", name="sw_show_fps", value=True)[0], 400)  # switched off: refused
+
+        state = _call("set", name="cb_cloud", value=0)[1]
+        self.assertEqual(state["notes"], {})
+        self.assertTrue(_option(state, "cb_smooth")["enabled"] and _option(state, "sw_show_fps")["enabled"])
+
+    def test_a_cloud_model_chosen_while_the_webcam_on_this_computer_is_on_waits_for_the_next_start(self):
+        self.addCleanup(lambda: _call("reset"))
+        self.addCleanup(lambda: _call("stop"))
+        self.assertTrue(self._live()[1]["live"])
+        state = _call("set", name="cb_cloud", value=1)[1]
+        self.assertTrue(state["cloud"]["next_start"])  # the model line says so
+        # The swap on screen still reads them until Stop.
+        self.assertTrue(_option(state, "cb_smooth")["enabled"] and _option(state, "sw_show_fps")["enabled"])
+        state = _call("stop")[1]
+        self.assertFalse(state["cloud"]["next_start"])
+        self.assertFalse(_option(state, "cb_smooth")["enabled"] or _option(state, "sw_show_fps")["enabled"])
 
     def test_the_preview_window_is_not_named(self):
         ui.update_status("The webcam is on. Close the preview window to stop.")

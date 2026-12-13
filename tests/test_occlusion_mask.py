@@ -266,6 +266,79 @@ class OcclusionAlphaTest(unittest.TestCase):
         self.assertEqual(big.shape, (512, 512))              # enhancer-sized crop
         self.assertTrue((big[130:380, 244:268] == 0).all())
 
+    def _alpha(self, model_mask):
+        class _Session:
+            def get_inputs(self):
+                return [type("Input", (), {"name": "input"})()]
+
+            def run(self, _outputs, _feed):
+                return [model_mask[np.newaxis, :, :, np.newaxis]]
+
+        with patch.object(face_swapper, "get_occluders", lambda: [_Session()]):
+            return face_swapper.occlusion_alpha(np.zeros((128, 128, 3), np.uint8), np.float64([[1, 0, 0], [0, 1, 0]]), 128)
+
+    def test_a_small_hole_inside_the_face_is_closed_and_a_large_one_is_kept(self):
+        """A mark on the forehead the model is unsure about must not show as a blotch
+        of the person's own skin; a cup in front of the mouth must stay."""
+        model_mask = np.zeros((256, 256), dtype=np.float32)
+        model_mask[40:216, 40:216] = 1.0    # face: 20..108 at 128px
+        model_mask[60:72, 150:166] = 0.3    # a mark: 6 x 8 px at 128px, touching nothing outside
+        model_mask[150:200, 100:160] = 0.0  # a cup: 25 x 30 px
+
+        alpha = self._alpha(model_mask)
+
+        self.assertGreater(int(alpha[28:39, 72:86].min()), 250)  # the mark and around it: swapped
+        self.assertTrue((alpha[75:100, 50:80] == 0).all())   # the cup: original
+
+    def test_the_face_is_swapped_right_up_to_a_hand_across_its_middle(self):
+        """A hand under the eyes: the eyes just above it keep the new face."""
+        model_mask = np.zeros((256, 256), dtype=np.float32)
+        model_mask[40:216, 40:216] = 1.0  # face: 20..108 at 128px
+        model_mask[120:, :] = 0.0         # hand over everything below row 60
+
+        alpha = self._alpha(model_mask)
+
+        self.assertTrue((alpha[60:, :] == 0).all())      # the hand: original
+        self.assertGreater(int(alpha[58, 64]), 230)       # 2 px above it, mid-face: swapped
+        self.assertLess(int(alpha[40, 21]), 160)          # at the face's own edge: still the wider fade
+
+    def test_a_thin_wire_across_the_face_is_not_taken_for_holes(self):
+        """Cut at 0.5, a slanted wire is a staircase of pixels that touch only at
+        their corners: it is one thing that reaches in from outside, not islands."""
+        model_mask = np.zeros((256, 256), dtype=np.float32)
+        model_mask[40:216, 40:216] = 1.0
+        wire = np.zeros((256, 256), dtype=np.float32)
+        cv2.line(wire, (0, 60), (255, 180), 1.0, 2, cv2.LINE_AA)  # about 1 px wide at 128 px
+        model_mask *= 1.0 - cv2.GaussianBlur(wire, (0, 0), 0.7)   # soft, as the model draws it
+
+        alpha = self._alpha(model_mask)
+
+        on_the_wire = cv2.resize(wire, (128, 128), interpolation=cv2.INTER_AREA)[30:98, 30:98] > 0.6
+        self.assertLess(float(alpha[30:98, 30:98][on_the_wire].mean()), 64)  # original
+
+    def test_an_edge_that_moves_a_little_moves_the_fade_a_little(self):
+        """A hand drifting by a quarter of a pixel must not make its edge jump a whole one."""
+        def hand_at(row):  # the hand's upper edge, soft as the model draws it, at this row of the 128-px crop
+            model_mask = np.zeros((256, 256), dtype=np.float32)
+            model_mask[40:216, 40:216] = 1.0
+            rows = np.arange(256, dtype=np.float32)[:, np.newaxis]
+            return np.minimum(model_mask, np.clip((row * 2 - rows) / 2 + 0.5, 0.0, 1.0))
+
+        above = [int(self._alpha(hand_at(57 + quarter / 4))[56, 64]) for quarter in range(5)]
+
+        self.assertLess(max(abs(b - a) for a, b in zip(above, above[1:])), 40)
+        self.assertGreater(above[-1] - above[0], 60)  # and it does move
+
+    def test_the_far_cheek_of_a_turned_face_keeps_the_wide_fade(self):
+        """Its outline runs down through the middle of the crop, beside the far eye."""
+        model_mask = np.zeros((256, 256), dtype=np.float32)
+        model_mask[40:216, 40:178] = 1.0  # the face ends at x 88 of 128, the far eye is at 82
+
+        alpha = self._alpha(model_mask)
+
+        self.assertLess(int(alpha[52, 88]), 70)    # the first pixel inside the outline, on the eye row
+        self.assertLess(int(alpha[52, 87]), 160)
+
 
 class OccluderAutoSelectTest(unittest.TestCase):
     def _loaded(self, pass_ms, tuned=None):

@@ -76,6 +76,7 @@ module.exports = async (win, app, asked, the) => {
     }
     ok(await js(`return document.querySelectorAll('#steps .step').length === 3 && document.querySelector('#more').hidden`), 'a webcam user sees three steps and nothing else to choose');
     ok((await text('#camera')).includes('Test camera') && /Choose a face photo to begin/.test(await text('#idle h1')), 'the camera is listed and the first thing asked for is a face photo');
+    ok(/Automatic \(inswapper_128\), on this computer/.test(await text('#steps .model')), `under the steps, the model in use: ${await text('#steps .model')}`);
 
     asked.files = [process.env.FACESWAPPER_APP_FACE];
     await click('[data-act=photos]');
@@ -111,8 +112,10 @@ module.exports = async (win, app, asked, the) => {
       return app.quit();
     }
 
-    await click('#morebtn');
+    await click('[data-act=model]');
     await until('more options', `!document.querySelector('#more').hidden && document.querySelectorAll('#more details').length >= 4`);
+    ok(await js(`const card = document.querySelector('#more details'); return card.dataset.card === 'Model' && card.open && !!card.querySelector('[data-set=cb_cloud]') && !!card.querySelector('[data-set=cb_swap_model]')`),
+      'Change, under the model, opens More options on its first card, Model, with where the swap is made and the face model');
     ok(/Mirror the picture/.test(await text('#more')) && /Flips the picture left to right/.test(await text('#more')), 'More options lists the options with the line under each saying what it does');
     ok(!/A different face for each person/.test(await text('#more')), 'without the option that needs a window of its own');
     await change('[data-set=sw_mirror]', 'el.checked = true');
@@ -131,6 +134,10 @@ module.exports = async (win, app, asked, the) => {
     ok(/Cost: about \$0\.10 a minute/.test(await text('#cloud-info')) && /until you click Stop/.test(await text('#cloud-info')) && !/preview window/.test(await text('#more')),
       'a cloud model says what it does, costs and cannot do, in words that fit this window');
     ok(!(await js(`return document.querySelector('#cloud-key').hidden`)) && /\$1\.02 at most/.test(await text('#cloud-limit')), 'with the box for the key and the most one start can cost');
+    ok(/in the cloud, about \$0\.10 a minute/.test(await text('#steps .model')) && await js(`return document.querySelector('[data-field=cb_swap_model]').hidden
+      && document.querySelector('[data-set=sw_show_fps]').disabled && !document.querySelector('[data-set=sw_mirror]').disabled
+      && /cloud model/.test(document.querySelector('[data-set=sw_mirror]').closest('details').querySelector('[data-note]').textContent)`),
+      'the model line names the cloud model; the face model is gone, what the cloud model does not use is switched off, and the card says so');
     await shot('5-cloud-model');
     asked.refuse = true;
     const before = asked.length;
@@ -144,6 +151,9 @@ module.exports = async (win, app, asked, the) => {
     await click('[data-act=reset]');
     await until('the reset', `S.a.s.options.find((o) => o.name === 'cb_cloud').value === 0 && !S.a.s.changed`);
     ok(!(await option('sw_mirror')) && !/\$/.test(await text('[data-act=start]')), 'Back to recommended settings: this computer again, free, every option as shipped');
+    await click('#more .close');
+    await until('more options to close', `document.querySelector('#more').hidden`);
+    ok(true, 'the X at the top of More options closes it');
 
     await click('[data-view=setup]');
     await until('setup', `document.querySelector('#sheet .needs')`);
@@ -152,6 +162,9 @@ module.exports = async (win, app, asked, the) => {
     await click('[data-view=about]');
     await until('about', `/Use it responsibly/.test(document.querySelector('#sheet').textContent)`);
     await shot('7-about');
+    await click('#sheet .close');
+    await until('the picture again', `document.querySelector('#sheet').hidden && S.view === 'live'`);
+    ok(true, 'the X at the top of About goes back to the picture');
     console.log('e2e ok');
     app.quit();  // as a person quits: the engine is asked to stop first
   } catch (e) {

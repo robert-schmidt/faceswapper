@@ -1,7 +1,7 @@
 {
   "name": "faceswapper-app",
   "productName": "faceswapper",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "faceswapper for the desktop: choose a face photo, pick your camera, start. A window onto the Python program in this repository.",
   "author": "Robert Schmidt",
   "license": "AGPL-3.0-only",

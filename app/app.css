@@ -22,6 +22,9 @@ button.quiet { background: none; border-color: transparent; color: var(--mute); 
 button.quiet:hover { color: var(--text); }
 button.icon { padding: 7px; line-height: 0; }
 button.icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+/* the close button of Setup, About and More options: the same corner of each */
+.close { position: fixed; top: 12px; right: 12px; z-index: 1; }  /* fixed: it stays put while the panel scrolls */
+.mac .close { top: 34px; }
 * { scrollbar-width: thin; scrollbar-color: #2c3242 transparent; }
 select, input[type=password] { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; }
 input[type=range] { width: 100%; accent-color: var(--text); }
@@ -61,6 +64,11 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 .sw input:checked::after { left: 18px; background: var(--ink); }
 .sw input:disabled { opacity: .45; cursor: default; }
 .sw + .help { margin: -4px 0 0 46px; }
+/* the model in use, under the three steps */
+.model { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+.model span { color: var(--mute); font-size: 12px; }
+.model b { grid-column: 1; font-weight: 500; font-size: 13px; overflow-wrap: anywhere; }
+.model button { grid-column: 2; grid-row: 1 / span 2; }
 #side footer { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; border-top: 1px solid var(--line); padding-top: 10px; }
 #morebtn { flex: 1; text-align: left; }
 #morebtn[aria-expanded=true], #side footer button.on { color: var(--text); background: var(--raise); border-color: #3a4154; }
@@ -119,7 +127,7 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 .path { font: 13px/1.5 ui-monospace, "SF Mono", Consolas, monospace; color: var(--mute); overflow-wrap: anywhere; }
 .versions { color: var(--mute); font-size: 13px; }
 
-#toast { position: fixed; right: 20px; top: 20px; z-index: 5; max-width: 440px; background: var(--raise); border: 1px solid var(--line); border-left: 2px solid var(--amber); border-radius: 8px; padding: 10px 14px; box-shadow: 0 10px 30px #0009; }
+#toast { pointer-events: none; position: fixed; right: 20px; top: 20px; z-index: 5; max-width: 440px; background: var(--raise); border: 1px solid var(--line); border-left: 2px solid var(--amber); border-radius: 8px; padding: 10px 14px; box-shadow: 0 10px 30px #0009; }
 
 @keyframes pulse { 50% { opacity: .4; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

@@ -21,6 +21,14 @@ function toast(msg) {
 // draws again only what changed: a menu that is open, or a box being typed in, is left alone
 const fresh = (key, value) => { const j = JSON.stringify(value); if (S.drawn[key] === j) return false; S.drawn[key] = j; return true; };
 const opt = (name) => S.a.s.options.find((o) => o.name === name);
+// the model in use, in a few words: the face model on this computer, or the cloud model and its price
+function modelName(s) {
+  if (s.cloud.model) return `${s.cloud.name}, in the cloud, about ${money(s.cloud.per_minute)} a minute${s.cloud.next_start ? ', from the next start' : ''}`;
+  const m = opt('cb_swap_model'), name = m.choices[m.value];
+  return `${name === 'Auto' ? 'Automatic (inswapper_128)' : name}, on this computer`;
+}
+// the same button in the same corner of Setup, About and More options; Escape does the same
+const closeX = (how) => `<button class="quiet icon close" ${how} aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`;
 
 async function refresh() {
   const turn = S.turn, a = await fsw.state();
@@ -58,8 +66,8 @@ function draw() {
 function drawSteps() {
   const s = S.a.s, ready = S.phase === 'ready';
   const cam = ready && opt('cb_camera'), vc = ready && opt('sw_virtual_camera'), photos = ready ? s.photos : [];
-  const paid = ready && s.cloud.model ? s.cloud.per_minute : 0;
-  if (!fresh('steps', [S.phase, photos, cam, vc, ready && s.live, paid, ready && s.can, S.starting, S.stopping, S.pic])) return;
+  const paid = ready && s.cloud.model ? s.cloud.per_minute : 0, model = ready && modelName(s);
+  if (!fresh('steps', [S.phase, photos, cam, vc, ready && s.live, paid, ready && s.can, S.starting, S.stopping, S.pic, model])) return;
   const steps = $('#steps'), had = steps.contains(document.activeElement) && document.activeElement;
   const focus = had && (had.id ? `#${had.id}` : had.dataset.set ? `[data-set=${had.dataset.set}]` : /^(start|stop)$/.test(had.dataset.act) ? '.go' : `[data-act=${had.dataset.act}]`);
   steps.innerHTML = `
@@ -84,7 +92,8 @@ function drawSteps() {
           paid ? `<small>cloud model: about ${money(paid)} a minute</small>` : ''}</button>`}
     </section>
     ${vc ? `<div><label class="sw"><input type="checkbox" data-set="sw_virtual_camera"${vc.value ? ' checked' : ''}${vc.enabled ? '' : ' disabled'}><span>${esc(vc.label)}</span></label>
-      <p class="help">${esc(vc.help)}</p></div>` : ''}`;
+      <p class="help">${esc(vc.help)}</p></div>` : ''}
+    ${model ? `<div class="model"><span>Model</span><b>${esc(model)}</b><button class="quiet" data-act="model" aria-label="Change the model">Change</button></div>` : ''}`;
   if (focus) (steps.querySelector(focus) || $('#stage')).focus();  // the keyboard stays where it was
 }
 
@@ -147,14 +156,14 @@ function drawMore() {
   const s = S.a.s, options = s.options.filter((o) => !ELSEWHERE.has(o.name));
   if (fresh('more', options.map((o) => [o.name, o.kind, o.card, o.label, o.help, o.choices, o.min, o.max]))) {
     const open = new Set([...panel.querySelectorAll('details[open]')].map((d) => d.dataset.card));
-    const cards = [...new Set(options.map((o) => o.card))];
-    panel.innerHTML = `<header><h2>More options</h2><button class="quiet" data-act="more">Close</button></header>
+    const cards = [...new Set([opt('cb_cloud').card, ...options.map((o) => o.card)])];  // "Model" first
+    panel.innerHTML = `${closeX('data-act="more"')}<header><h2>More options</h2></header>
       <p class="help">Everything here is already on the setting that works best for most people. Each has a line saying what it does.</p>
       <button data-act="reset" id="reset">Back to recommended settings</button>
       ${cards.map((card, i) => {
         const mine = options.filter((o) => o.card === card), names = mine.map((o) => o.name);
-        return `<details class="card" data-card="${esc(card)}"${open.has(card) || (!open.size && (i === 0 || (names.includes('cb_cloud') && s.cloud.model))) ? ' open' : ''}>
-          <summary>${esc(card)}</summary><div>${names.includes('sw_keep_fps') ? fileTop() : ''}${mine.map(control).join('')}</div></details>`;
+        return `<details class="card" data-card="${esc(card)}"${open.has(card) || (!open.size && i === 0) ? ' open' : ''}>
+          <summary>${esc(card)}</summary><div><p class="note" data-note hidden></p>${names.includes('sw_keep_fps') ? fileTop() : ''}${mine.map(control).join('')}</div></details>`;
       }).join('')}`;
     delete S.drawn.target;
     delete S.drawn.keynote;
@@ -167,11 +176,18 @@ function drawMore() {
     if (o.kind === 'switch') el.checked = o.value; else if (el.value !== String(o.value)) el.value = String(o.value);
   }
   $('#reset').disabled = !s.can.reset;
+  // what of a card a cloud model does not use, in the window's words; nothing while the swap is on this computer
+  for (const card of panel.querySelectorAll('details.card')) {
+    const note = $('[data-note]', card), text = s.notes?.[card.dataset.card] || '';
+    if (note.textContent !== text) note.textContent = text;
+    note.hidden = !text;
+  }
   // the cloud model: what it does and costs, the key, the limit, in the engine's words
   const cloud = s.cloud, key = $('#key');
   $('#cloud-info').textContent = cloud.info;
   $('#cloud-key').hidden = !cloud.model;
   $('[data-field=cb_cloud_minutes]').hidden = !cloud.model;
+  $('[data-field=cb_swap_model]').hidden = !!cloud.model;  // a face model of this computer
   $('#cloud-key-note').textContent = cloud.key_note;
   $('#cloud-limit').textContent = cloud.limit_note;
   for (const el of key.elements) el.disabled = !cloud.key_open;
@@ -214,7 +230,7 @@ function setupSheet() {
   const row = (cls, name, note, button = '') => `<li class="${cls}"><b>${esc(name)}</b><span>${esc(note)}</span>${button}</li>`;
   const extra = (name, link) => (u.fixes[name] ? `<button data-fix="${name}" title="Runs: ${esc(u.fixes[name])}"${off}>Install</button>` : `<button class="quiet" data-link="${link}">How to install</button>`);
   return `<div class="sheet-view">
-    <div class="row"><h1>Setup</h1><button class="quiet" data-view="live">Back to the picture</button></div>
+    <h1>Setup</h1>
     ${u.ready ? '' : '<p class="lead">faceswapper needs Python and a set of packages. It installs them by itself, into its own folder, and changes nothing else on your computer.</p>'}
     <section><h2>What faceswapper needs</h2>
       <ul class="needs">
@@ -246,11 +262,10 @@ function aboutSheet() {
   return `<div class="sheet-view">
     <div class="row"><div class="mark big" aria-label="faceswapper">faceswapper<i></i></div></div>
     <p class="lead">Real-time face swap for your webcam: choose a face photo, pick your camera, start.</p>
-    <p>This window is a face for the faceswapper program, which does all the work on this computer. Nothing leaves it unless you choose a cloud model under More options,
+    <p>This window is a face for the faceswapper program, which does all the work on this computer. Nothing leaves it unless you choose a cloud model under More options, Model,
       which sends your camera video and face photo to Reactor and is paid from your own account there.</p>
     <p><b>Use it responsibly.</b> Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone.</p>
-    <p class="row"><button class="primary" data-link="readme">How to use it</button><button data-link="issues">Report a problem</button><button class="quiet" data-link="licence">AGPL-3.0 licence</button>
-      <button class="quiet" data-view="live">Back to the picture</button></p>
+    <p class="row"><button class="primary" data-link="readme">How to use it</button><button data-link="issues">Report a problem</button><button class="quiet" data-link="licence">AGPL-3.0 licence</button></p>
     <h2>Built on</h2>
     <p>faceswapper is a modified copy of Deep-Live-Cam; the swap itself is their work. uv installs Python and the packages, Electron draws this window.</p>
     <p class="row">${[['original', 'Deep-Live-Cam'], ['repo', 'Source on GitHub'], ['uv', 'uv'], ['electron', 'Electron']].map(([k, name]) => `<button class="quiet" data-link="${k}">${name}</button>`).join('')}</p>
@@ -265,7 +280,7 @@ function drawSheet() {
   if (S.view === 'live') { delete S.drawn.sheet; return; }
   const what = S.view === 'setup' ? ['setup', a.setup, a.engine?.on, a.engine?.ended, a.s?.ready, a.s?.version, a.working, a.data] : ['about', a.app, a.s?.version];
   if (!fresh('sheet', what)) return;
-  sheet.innerHTML = S.view === 'setup' ? setupSheet() : aboutSheet();
+  sheet.innerHTML = closeX('data-view="live"') + (S.view === 'setup' ? setupSheet() : aboutSheet());
   log();
 }
 function log(line) {
@@ -301,7 +316,17 @@ const ACTS = {
   forget: () => call('forget'),
   swap: () => { S.pic++; return call('swap'); },
   random: () => { S.pic++; return call('random'); },  // saved under the same file name each time: a new picture all the same
-  more: () => { S.more = !S.more; draw(); (S.more ? $('#more button') : $('#morebtn')).focus(); },
+  more: () => { S.more = !S.more; if (S.more) S.view = 'live'; draw(); (S.more ? $('#more button') : $('#morebtn')).focus(); },
+  model: () => {  // "Change" under the three steps: More options, on the card "Model", the keyboard on its first menu
+    S.view = 'live';  // a sheet and the options do not fit side by side
+    S.more = true;
+    draw();
+    const menu = $('#more [data-set=cb_cloud]'), card = menu?.closest('details');
+    if (!card) return;
+    card.open = true;
+    $('#more').scrollTop = 0;  // "Model" is the first card: its top, the heading and the X all in view
+    menu.focus();
+  },
   restart: async () => { await fsw.restart(); S.turn++; refresh(); },
   setup: async () => {
     const waiting = fsw.setup();

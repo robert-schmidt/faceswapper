@@ -384,6 +384,51 @@ class WindowTest(unittest.TestCase):
         self.assertNotIn("$", main.btn_live.text())
         self.assertTrue(main._cloud_details.isHidden())
 
+    def test_the_model_card_comes_first_and_holds_the_settings_of_the_model_chosen(self):
+        from PySide6.QtWidgets import QGroupBox
+        main = self._window()
+        column = main._more.layout()
+        cards = [column.itemAt(i).widget() for i in range(column.count())
+                 if isinstance(column.itemAt(i).widget(), QGroupBox)]
+        model = cards[0]
+        self.assertEqual(model.title(), "Model")
+        self.assertTrue(model.isAncestorOf(main.cb_cloud) and model.isAncestorOf(main.cb_swap_model))
+        self.assertNotIn("Cloud model (optional, paid)", [card.title() for card in cards])  # it is in "Model" now
+        # Still used with a cloud model: the camera, its picture, the virtual camera; the rest also by a file swap.
+        kept = (main.cb_camera, main.sw_virtual_camera, main.sw_mirror, main.cb_resolution, main.sw_occlusion,
+                main.sw_many_faces, main.sw_poisson, main.cb_enhancer, main.cb_det_size, main.cb_swap_model,
+                main.s_transparency, main.s_sharpness, main.s_mouth, main.sw_keep_fps)
+        unused = (main.cb_smooth, main.sw_show_fps)  # read by the live swap on this computer only
+
+        def check(cloud_chosen):
+            self.assertEqual(main.cb_swap_model.isVisibleTo(model), not cloud_chosen)
+            self.assertEqual(main.ed_cloud_key.isVisibleTo(model), cloud_chosen)
+            self.assertEqual(main.cb_cloud_minutes.isVisibleTo(model), cloud_chosen)
+            self.assertTrue(all(widget.isEnabled() for widget in kept))
+            self.assertEqual([widget.isEnabled() for widget in unused], [not cloud_chosen] * len(unused))
+            self.assertEqual(len(main._card_notes), 2)  # on "Face and picture" and on "Fine tuning"
+            self.assertEqual([note.isHidden() for note in main._card_notes], [not cloud_chosen] * 2)
+
+        check(False)
+        main.cb_cloud.setCurrentIndex(1)
+        check(True)
+        self.assertIn("cloud model", main._card_notes[0].text())
+        main.cb_cloud.setCurrentIndex(0)
+        check(False)
+        # Chosen while the webcam on this computer is on: it reads Smooth mode and Show speed until it is stopped.
+        running = Mock(isVisible=lambda: True, cloud_model="")
+        with patch.object(ui, "_WEBCAM_PREVIEW", running), patch.object(ui, "_MAIN", main):
+            main.cb_cloud.setCurrentIndex(1)
+            self.assertTrue(all(widget.isEnabled() for widget in unused))
+            ui.WebcamPreviewWindow.closeEvent(running, Mock())  # Stop
+            check(True)
+        main.cb_cloud.setCurrentIndex(0)
+        modules.globals.cloud_model = XMAX
+        opened = self._window()  # as it opens with a cloud model saved
+        self.assertFalse(opened.cb_smooth.isEnabled() or opened.sw_show_fps.isEnabled())
+        self.assertTrue(opened._local_details.isHidden())
+        self.assertFalse(any(note.isHidden() for note in opened._card_notes))
+
     def test_choosing_a_cloud_model_says_what_it_does_costs_and_cannot_do(self):
         _APP.setStyleSheet(ui.QSS)  # as the app runs: its paddings are part of the width
         self.addCleanup(_APP.setStyleSheet, "")

@@ -40,8 +40,8 @@ from modules.utilities import is_image, is_video
 # "A different face for each person" (sw_map_faces), whose face chooser is a window of its own.
 SWITCHES = ("sw_virtual_camera", "sw_occlusion", "sw_many_faces", "sw_mirror", "sw_show_fps", "sw_poisson",
             "sw_keep_fps", "sw_keep_audio", "sw_keep_frames")
-MENUS = ("cb_camera", "cb_smooth", "cb_resolution", "cb_swap_model", "cb_enhancer", "cb_det_size",
-         "cb_cloud", "cb_cloud_minutes")
+MENUS = ("cb_camera", "cb_cloud", "cb_swap_model", "cb_cloud_minutes",  # the last three: the card "Model", in its order
+         "cb_smooth", "cb_resolution", "cb_enhancer", "cb_det_size")
 SLIDERS = ("s_transparency", "s_sharpness", "s_mouth")
 # A request that is one button of the window: pressed only while the window has it enabled.
 BUTTONS = {"start": "btn_live", "reset": "btn_reset", "forget": "btn_cloud_forget", "key": "btn_cloud_key",
@@ -143,6 +143,8 @@ def _look() -> None:
         "can": {what: getattr(main, button).isEnabled() for what, button in BUTTONS.items()},
         "changed": ui._options_changed(),
         "options": [_describe(name) for name in (*SWITCHES, *MENUS, *SLIDERS)],
+        # by card: the line on top of it saying what of it a cloud model does not use, while one is chosen
+        "notes": {note.parent().title(): note.text() for note in main._card_notes if not note.isHidden()},
         "cloud": {
             "model": model,
             "name": cloud.MODELS[model]["name"] if model else "",
@@ -152,6 +154,8 @@ def _look() -> None:
             "key_note": main._cloud_key_label.text(),
             "limit_note": main._cloud_limit_label.text(),
             "key_open": main.ed_cloud_key.isEnabled(),
+            # chosen while the webcam on this computer is on: used from the next start
+            "next_start": bool(live is not None and live.isVisible() and live.cloud_model != model),
         },
         "ffmpeg": _FFMPEG,
     }

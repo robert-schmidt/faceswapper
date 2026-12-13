@@ -793,10 +793,12 @@ class MainWindow(QMainWindow):
         self.btn_reset.setToolTip(_("Puts every option below back to the setting that works best for most people."))
         self.btn_reset.clicked.connect(self._on_reset)
         column.addWidget(self.btn_reset)
+        self._card_notes = []  # "Not used with a cloud model": one line on top of a card, shown while one is chosen
+        column.addWidget(self._build_model_card())
         column.addWidget(self._build_picture_card())
-        column.addWidget(self._build_cloud_card())
         column.addWidget(self._build_sliders_card())
         column.addWidget(self._build_file_card())
+        self._show_cloud()  # once every card exists: it switches off what a cloud model does not use
         footer = QLabel(_("Based on Deep-Live-Cam"))
         footer.setObjectName("linkLabel")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -924,12 +926,23 @@ class MainWindow(QMainWindow):
 
     # ── more options: the webcam picture ─────────────────────────────────
 
+    def _card_note(self, text: str) -> QLabel:
+        """The line on top of a card saying what of it a cloud model does not use (see _show_cloud)."""
+        note = _help(_(text))
+        self._card_notes.append(note)
+        return note
+
     def _build_picture_card(self) -> QGroupBox:
-        card = QGroupBox(_("Webcam picture"))
+        card = QGroupBox(_("Face and picture"))
         grid = QGridLayout(card)
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(4)
         grid.setColumnStretch(1, 1)
+        grid.addWidget(self._card_note(
+            "With a cloud model, which replaces the whole person, the webcam uses only Mirror the picture "
+            "and Picture size from here. The others, except Smooth mode and Show speed, still apply to "
+            "'Swap a face in a photo or video file'."),
+            0, 0, 1, 2)
 
         self.sw_occlusion = self._switch(
             "occlusion_mask", _label("Keep hands and objects in front of the face", "Occlusion Mask"),
@@ -954,9 +967,9 @@ class MainWindow(QMainWindow):
             "Blends the edge of the new face into the skin. Leave off unless you see an edge.")
         switches = [self.sw_occlusion, self.sw_many_faces, self.sw_map_faces,
                     self.sw_mirror, self.sw_show_fps, self.sw_poisson]
-        for row, sw in enumerate(switches):
+        for row, sw in enumerate(switches, 1):
             grid.addWidget(sw, row, 0, 1, 2)
-        row = len(switches)
+        row = len(switches) + 1
 
         def menu(label: str, box: QComboBox, tip: str) -> None:
             nonlocal row
@@ -998,20 +1011,6 @@ class MainWindow(QMainWindow):
              "Asked from the camera at the next start; it gives the nearest size it has. "
              "1280 x 720 looks best in video calls. Pick 640 x 480 if the video stutters.")
 
-        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
-        self.cb_swap_model = _Menu()
-        self.cb_swap_model.addItems(["Auto" if name == "auto" else name for name in SWAP_MODEL_CHOICES])
-        self.cb_swap_model.setCurrentIndex(SWAP_MODEL_CHOICES.index(modules.globals.swap_model))
-        self.cb_swap_model.currentIndexChanged.connect(
-            lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
-        self.cb_swap_model.setToolTip(_(
-            "Auto and inswapper_128: the original model, drawn at 256 px on close faces where "
-            "the hardware is fast enough. hyperswap_1a_256 / 1b: 256 px, a different look. "
-            "alphaface_256: most natural close-ups, about 6x slower."))
-        menu(_label("Face model", "Swap model:"), self.cb_swap_model,
-             "Leave on Auto (inswapper_128, the original). The others draw the face "
-             "differently and need a download of about 500 MB.")
-
         self.cb_enhancer = _Menu()
         self.cb_enhancer.addItems(["None", "GFPGAN", "GPEN-512", "GPEN-256"])
         initial = "None"
@@ -1046,11 +1045,12 @@ class MainWindow(QMainWindow):
              "but loses faces further from the camera.")
         return card
 
-    # ── more options: a cloud model in place of this computer ────────────
+    # ── more options: the model, on this computer or in the cloud ────────
 
-    def _build_cloud_card(self) -> QGroupBox:
+    def _build_model_card(self) -> QGroupBox:
         from modules import cloud
-        card = QGroupBox(_("Cloud model (optional, paid)"))
+        from modules.processors.frame.face_swapper import SWAP_MODEL_CHOICES
+        card = QGroupBox(_("Model"))
         column = QVBoxLayout(card)
         column.setSpacing(6)
 
@@ -1071,6 +1071,34 @@ class MainWindow(QMainWindow):
         column.addLayout(row)
         self._cloud_info = _help("")
         column.addWidget(self._cloud_info)
+
+        # Shown while the swap is made on this computer: the model that draws the face.
+        self._local_details = QWidget()
+        local = QVBoxLayout(self._local_details)
+        local.setContentsMargins(0, 0, 0, 0)
+        local.setSpacing(4)
+        face_row = QHBoxLayout()
+        label = _label("Face model", "Swap model:")
+        face_row.addWidget(QLabel(label))
+        self.cb_swap_model = _Menu()
+        self.cb_swap_model.addItems(["Auto" if name == "auto" else name for name in SWAP_MODEL_CHOICES])
+        self.cb_swap_model.setCurrentIndex(SWAP_MODEL_CHOICES.index(modules.globals.swap_model))
+        self.cb_swap_model.currentIndexChanged.connect(
+            lambda i: self._on_swap_model_change(SWAP_MODEL_CHOICES[i]))
+        self.cb_swap_model.setToolTip(_(
+            "Auto and inswapper_128: the original model, drawn at 256 px on close faces where "
+            "the hardware is fast enough. hyperswap_1a_256 / 1b: 256 px, a different look. "
+            "alphaface_256: most natural close-ups, about 6x slower."))
+        tip = _("Auto is inswapper_128, the original and the default. hyperswap_1a_256 and hyperswap_1b_256 "
+                "give a different look, drawn at 256 px. alphaface_256 gives the most natural close-ups but "
+                "is about 6 times slower. Those three need a download of about 500 MB the first time. "
+                "A new choice is used at once, also while the webcam is on, after a pause of a few seconds.")
+        self.cb_swap_model.setAccessibleName(label)
+        self.cb_swap_model.setAccessibleDescription(tip)
+        face_row.addWidget(self.cb_swap_model, 1)
+        local.addLayout(face_row)
+        local.addWidget(_help(tip))
+        column.addWidget(self._local_details)
 
         # Shown once a cloud model is chosen: the key, and the limit on what a start can cost.
         self._cloud_details = QWidget()
@@ -1116,14 +1144,23 @@ class MainWindow(QMainWindow):
         self._cloud_limit_label = _help("")
         details.addWidget(self._cloud_limit_label)
         column.addWidget(self._cloud_details)
-        self._show_cloud()
         return card
 
     def _show_cloud(self, key_note: str = "") -> None:
-        """The cloud card and the Start button, as they read for the model now chosen."""
+        """The Model card, the other cards and the Start button, as they read for the model now chosen."""
         from modules import cloud
         model = modules.globals.cloud_model
         self._cloud_details.setVisible(bool(model))
+        self._local_details.setVisible(not model)
+        # Read only by the live swap on this computer (_ProcessingWorker), neither by a cloud session
+        # (_CloudWorker) nor by a file swap. The rest of those cards still apply to a file: the notes say so.
+        # A webcam on this computer that is still on uses them until it is stopped (see the preview's closeEvent).
+        preview = _WEBCAM_PREVIEW
+        local_live = preview is not None and preview.isVisible() and not preview.cloud_model
+        for widget in (self.cb_smooth, self.sw_show_fps):
+            widget.setEnabled(not model or local_live)
+        for note in self._card_notes:
+            note.setVisible(bool(model))
         if hasattr(self, "_hardware_label"):
             self._hardware_label.setText(hardware_line())
         if not model:
@@ -1220,11 +1257,11 @@ class MainWindow(QMainWindow):
         from modules import cloud
         source = modules.globals.source_path
         if not cloud.installed():
-            return "The cloud model needs one more install: see 'Cloud model' under More options."
+            return "The cloud model needs one more install: see 'Model' under More options."
         if not source or not is_image(source):
             return "Choose a face photo first (step 1)."
         if not cloud.key():
-            return "Enter your Reactor key first: More options, Cloud model."
+            return "Enter your Reactor key first: More options, Model."
         return ""
 
     # ── more options: fine tuning ────────────────────────────────────────
@@ -1248,17 +1285,20 @@ class MainWindow(QMainWindow):
             grid.addWidget(_help(_(tip)), row + 1, 1)
             return s
 
+        grid.addWidget(self._card_note(
+            "Not used for the webcam with a cloud model, which replaces the whole person. "
+            "They still apply to 'Swap a face in a photo or video file'."), 0, 0, 1, 2)
         self.s_transparency = slider(
-            0, _label("Swap strength", "Transparency"),
+            1, _label("Swap strength", "Transparency"),
             "All the way right shows the new face completely; lower lets your own face show through.",
             0.0, 1.0, modules.globals.opacity, 100, self._on_transparency_change)
         self.s_sharpness = slider(
-            2, _label("Extra sharpening", "Sharpness"),
+            3, _label("Extra sharpening", "Sharpness"),
             "Makes the face area crisper. Too much looks grainy. All the way left is off.",
             0.0, 5.0, modules.globals.sharpness, 10, self._on_sharpness_change)
         # Mouth mask — always starts at 0 (disabled) on launch
         self.s_mouth = slider(
-            4, _label("Show my real mouth", "Mouth Mask"),
+            5, _label("Show my real mouth", "Mouth Mask"),
             "All the way left keeps the new face's mouth; further right shows more of your own mouth and chin.",
             0.0, 100.0, modules.globals.mouth_mask_size, 1, self._on_mouth_mask_change)
         self.s_mouth.sliderPressed.connect(self._on_mouth_mask_pressed)
@@ -2338,6 +2378,8 @@ class WebcamPreviewWindow(QWidget):
         global _WEBCAM_PREVIEW
         if _WEBCAM_PREVIEW is self:
             _WEBCAM_PREVIEW = None
+            if _MAIN is not None:
+                _MAIN._show_cloud()  # Smooth mode and Show speed: off now if a cloud model was chosen meanwhile
         event.accept()
 
 

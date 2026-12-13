@@ -670,6 +670,19 @@ OCCLUDER_SIZE = 256
 # a microphone painted over (44 occluded faces).
 OCCLUDER_EDGE_FEATHER = 1.5
 OCCLUDER_CONTOUR_FEATHER = 2.0
+# In the middle of the aligned face (eyes, nose, mouth) an edge that runs across
+# the face is something in front of it, a hand lying under the eyes, not the
+# face's own contour: the fade there is tighter still. With such a hand the two
+# fades above gave 17% of the visible eye area back to the person's own eyes on
+# a test frame; this gives 12% (5% for a hand held level). Edges running down
+# the face keep the contour's fade, because on a turned head the far cheek's
+# outline passes through the middle as well.
+OCCLUDER_MIDDLE_FEATHER = 0.75
+# An island of "covered" that touches nothing outside the face and is smaller
+# than this share of the crop is the model unsure about a mark or a highlight,
+# not a hand or a cup, which reach in from the edge. Feathered, one on a
+# forehead showed as a blotch of the person's own skin three times its size.
+OCCLUDER_HOLE_MAX = 0.006
 # Occluders thinner than this kernel (fingers, glasses frames) are closed over
 # when finding the face contour, so they don't get the wide feather.
 _OCCLUDER_CLOSE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
@@ -847,6 +860,30 @@ def occlusion_mask_ready() -> bool:
     return bool(_OCCLUDERS)
 
 
+@functools.lru_cache(maxsize=1)
+def _face_middle() -> np.ndarray:
+    """1 in the middle of the 128-px aligned face (eyes, nose, mouth: the same
+    place for every face), fading to 0 before the cheeks, chin and hairline."""
+    middle = np.zeros((128, 128), np.float32)
+    cv2.ellipse(middle, (64, 60), (34, 36), 0, 0, 360, 1.0, -1)
+    middle = cv2.GaussianBlur(middle, (0, 0), 3.0)
+    middle.setflags(write=False)  # shared by every caller
+    return middle
+
+
+def _small_holes(face: np.ndarray) -> np.ndarray:
+    """Where ``face`` (bool: the model's mask cut at 0.5) has a small island of
+    "covered" inside it; see OCCLUDER_HOLE_MAX. Islands are joined across
+    corners: a thin wire or a glasses rim running diagonally is one piece that
+    reaches the outside, not a row of islands."""
+    _count, labels, stats, _centres = cv2.connectedComponentsWithStats((~face).astype(np.uint8), connectivity=8)
+    x, y, w, h, area = stats.T
+    height, width = face.shape
+    small = (area <= OCCLUDER_HOLE_MAX * face.size) & (x > 0) & (y > 0) & (x + w < width) & (y + h < height)
+    small[0] = False  # label 0 is the face itself
+    return small[labels]
+
+
 def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarray]:
     """Mask in aligned-face space (``size`` x ``size``, uint8): 255 where the
     face is visible, 0 where something covers it. None if unavailable.
@@ -869,15 +906,24 @@ def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarr
     ])
     # Feathering is done at 128px whatever the caller's crop size is.
     mask = cv2.resize(mask, (128, 128), interpolation=cv2.INTER_AREA)
+    holes = _small_holes(mask > 0.5)
+    if holes.any():
+        # Closed in the model's own soft mask, with the dip of the face around each one.
+        rim = cv2.dilate(holes.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & (mask > 0.5)
+        mask = np.where(holes | rim, np.float32(1.0), mask)
 
-    def feather(m: np.ndarray, sigma: float) -> np.ndarray:
+    def feather(m: np.ndarray, sigma: float, sideways: float = 0.0) -> np.ndarray:
         # Blur, then stretch [0.5, 1] to [0, 1]: the edge stays where the
         # model put it and the fade falls on the face side of it.
-        return np.clip(cv2.GaussianBlur(m, (0, 0), sigma) * 2.0 - 1.0, 0.0, 1.0)
+        return np.clip(cv2.GaussianBlur(m, (0, 0), sigmaX=sideways or sigma, sigmaY=sigma) * 2.0 - 1.0, 0.0, 1.0)
 
     contour = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _OCCLUDER_CLOSE_KERNEL)
     alpha = np.minimum(feather(mask, OCCLUDER_EDGE_FEATHER),
                        feather(contour, OCCLUDER_CONTOUR_FEATHER))
+    middle = _face_middle()
+    tight = np.minimum(feather(mask, OCCLUDER_MIDDLE_FEATHER),
+                       feather(contour, OCCLUDER_MIDDLE_FEATHER, sideways=OCCLUDER_CONTOUR_FEATHER))
+    alpha = middle * tight + (1.0 - middle) * alpha
     alpha = (np.minimum(mask, alpha) * 255.0).astype(np.uint8)
     if size != 128:
         alpha = cv2.resize(alpha, (size, size), interpolation=cv2.INTER_LINEAR)
