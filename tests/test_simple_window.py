@@ -173,6 +173,17 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(modules.globals.source_paths, [])
         self.assertTrue(main.source_label.pixmap().isNull())
 
+    def test_the_window_is_as_wide_as_its_page_at_any_font(self):
+        # With Linux's default font the page was wider than the window: a sideways scroll bar.
+        _APP.setStyleSheet(ui.QSS + " QWidget { font-size: 14pt; }")
+        self.addCleanup(_APP.setStyleSheet, "")
+        modules.globals.show_more = True
+        main = self._window()
+        main.show()
+        page = main.centralWidget().widget().minimumSizeHint().width()
+        self.assertGreater(page, ui.ROOT_WIDTH)  # or this checks nothing
+        self.assertGreaterEqual(main.width(), min(page, main.screen().availableGeometry().width()))
+
     def test_the_mouse_wheel_scrolls_the_page_not_a_setting(self):
         # One notch over 'Swap strength' changed it, and over 'Face model' on
         # Windows it started a 500 MB download, while scrolling the options.

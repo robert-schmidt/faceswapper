@@ -828,9 +828,11 @@ class MainWindow(QMainWindow):
         # As tall as the page needs, up to what the screen has; the rest scrolls.
         layout = self.centralWidget().widget().layout()
         layout.activate()
-        width = max(self.width(), ROOT_WIDTH)
-        need = max(layout.totalHeightForWidth(width), layout.totalSizeHint().height())
         area = self.screen().availableGeometry() if self.screen() else None
+        # As wide as the page needs beside its scroll bar, whatever the system's font: no sideways scrolling.
+        fit = layout.minimumSize().width() + self.centralWidget().verticalScrollBar().sizeHint().width()
+        width = max(self.width(), ROOT_WIDTH, min(fit, area.width()) if area else fit)
+        need = max(layout.totalHeightForWidth(width), layout.totalSizeHint().height())
         self.resize(width, min(need, area.height() - 80) if area else need)
         if area and self.isVisible() and self.frameGeometry().bottom() > area.bottom():
             self.move(self.x(), max(area.top(), area.bottom() - self.frameGeometry().height()))  # all of it on screen
@@ -1127,8 +1129,8 @@ class MainWindow(QMainWindow):
                 "models in this menu replace the whole person instead, on rented hardware, for money."))
             return
         a_minute = cloud.per_minute(model)
-        # Short: a longer line made the whole page wider than the window.
-        self.btn_live.setText(f"3. Start webcam (cloud: ${a_minute:.2f} a minute)")
+        # On a line of its own: beside the label it made the whole page wider than the window.
+        self.btn_live.setText(f"3. Start webcam\n(${a_minute:.2f} a minute)")
         self._cloud_info.setText(
             "What it does: replaces the whole person in the picture (face, hair, body and usually "
             "the clothes) with the person in your face photo, the way Decart's Lucy does. The swap "
