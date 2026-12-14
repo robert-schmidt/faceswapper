@@ -8,6 +8,7 @@ from types import ModuleType
 from typing import Any, List, Callable
 
 import numpy as np
+import psutil
 from tqdm import tqdm
 
 import modules
@@ -123,6 +124,26 @@ def process_video(source_path: str, frame_paths: list[str], process_frames: Call
     with tqdm(total=total, desc='Processing', unit='frame', dynamic_ncols=True, bar_format=progress_bar_format) as progress:
         progress.set_postfix({'execution_providers': modules.globals.execution_providers, 'execution_threads': modules.globals.execution_threads, 'max_memory': modules.globals.max_memory})
         multi_process_frame(source_path, frame_paths, process_frames, progress)
+
+
+def _end(proc: subprocess.Popen) -> None:
+    """Ends an ffmpeg this job started, together with what that one started. Where ffmpeg is a launcher on the
+    PATH (Chocolatey and Scoop install it so on Windows) the real ffmpeg is the launcher's child: killing the
+    launcher alone leaves it running, with the half-made video and the user's own video held open."""
+    try:
+        family = psutil.Process(proc.pid).children(recursive=True)
+    except Exception:
+        family = []
+    for one in (*family, proc):
+        try:
+            one.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(5)
+        psutil.wait_procs(family, timeout=5)
+    except Exception:
+        pass
 
 
 def process_video_in_memory(source_path: str, target_path: str, fps: float) -> bool:
@@ -427,9 +448,5 @@ def _run_pipe_pipeline(
             detect_executor.shutdown(wait=False, cancel_futures=True)
         for proc in (reader, writer):
             if proc:
-                try:
-                    proc.kill()
-                    proc.wait(5)  # gone, and its file let go of, before core.start removes the temp folder
-                except Exception:
-                    pass
+                _end(proc)  # gone, and its files let go of, before core.start removes the temp folder
         writer_log.close()

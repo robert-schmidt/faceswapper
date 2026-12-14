@@ -72,14 +72,18 @@ def extract_frames(target_path: str) -> None:
     
     # Write a contiguous image sequence so the later "%04d.png" input pattern
     # used during encoding can consume every frame reliably.
-    run_ffmpeg(
-        [
-            "-i", target_path,
-            "-vf", "format=rgb24",  # Use video filter for format conversion (faster)
-            "-vsync", "0",  # Prevent frame duplication
-            os.path.join(temp_directory_path, "%04d.png"),
-        ]
-    )
+    # One image per frame of the video, none doubled. ffmpeg 5.1 named that option -fps_mode and newer versions
+    # dropped -vsync (9.1 refuses it: no frame was extracted); ffmpeg before 5.1 knows only -vsync.
+    for timing in (["-fps_mode", "passthrough"], ["-vsync", "0"]):
+        if run_ffmpeg(
+            [
+                "-i", target_path,
+                "-vf", "format=rgb24",  # Use video filter for format conversion (faster)
+                *timing,
+                os.path.join(temp_directory_path, "%04d.png"),
+            ]
+        ):
+            break
 
 
 def create_video(target_path: str, fps: float = 30.0) -> bool:

@@ -74,5 +74,23 @@ class DetectFpsTests(unittest.TestCase):
             self.assertEqual(utilities.detect_fps("demo.mp4"), 30.0)
 
 
+
+class ExtractFramesTests(unittest.TestCase):
+    def test_extract_frames_uses_the_timing_option_this_ffmpeg_knows(self) -> None:
+        utilities = _load_utilities_module()
+        for knows_fps_mode, tries in ((True, 1), (False, 2)):  # ffmpeg from 5.1 on; ffmpeg before 5.1
+            asked = []
+
+            def run(args, knows_fps_mode=knows_fps_mode, asked=asked):
+                asked.append(args)
+                return ("-fps_mode" in args) if knows_fps_mode else ("-vsync" in args)
+
+            with mock.patch.object(utilities, "run_ffmpeg", run):
+                utilities.extract_frames("demo.mp4")
+            self.assertEqual(len(asked), tries)
+            self.assertIn("-fps_mode", asked[0])  # the first try never holds the option ffmpeg 9.1 refuses
+            self.assertNotIn("-vsync", asked[0])
+
+
 if __name__ == "__main__":
     unittest.main()
