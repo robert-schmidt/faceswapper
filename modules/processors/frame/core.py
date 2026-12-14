@@ -12,6 +12,7 @@ from tqdm import tqdm
 
 import modules
 import modules.globals
+from modules import licence
 from modules.face_analyser import get_one_face
 
 FRAME_PROCESSORS_MODULES: List[ModuleType] = []
@@ -93,6 +94,10 @@ def multi_process_frame(source_path: str, temp_frame_paths: List[str], process_f
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Process in batches to manage memory better
         for i in range(0, len(temp_frame_paths), batch_size):
+            # Out of the pool's with-block, which waits for the batch before (all of it is done by now), and up
+            # to core.start, which removes the frames. Each swap counts its own time (face_swapper.swap_face).
+            if not licence.spend():
+                raise licence.Over()
             batch = temp_frame_paths[i:i + batch_size]
             futures = []
             
@@ -106,6 +111,10 @@ def multi_process_frame(source_path: str, temp_frame_paths: List[str], process_f
                     future.result()
                 except Exception as e:
                     print(f"Error processing frame: {e}")
+    # The job's last check, as after a photo: a swap of the last batch that ran out of time left its frame as it
+    # came, and no batch follows to stop the job, so a half-swapped video would be saved as if whole.
+    if not licence.paid():
+        raise licence.Over()
 
 
 def process_video(source_path: str, frame_paths: list[str], process_frames: Callable[[str, List[str], Any], None]) -> None:
@@ -303,6 +312,7 @@ def _run_pipe_pipeline(
 
     reader = None
     writer = None
+    detect_executor = None
     # ffmpeg's messages go to a file, not a pipe: nothing reads a pipe while
     # frames flow, and once it is full (a damaged video makes the decoder log
     # an error per frame) ffmpeg waits, and this loop waits for it, for ever.
@@ -350,6 +360,9 @@ def _run_pipe_pipeline(
                 raw = reader.stdout.read(frame_size)
                 if len(raw) != frame_size:
                     break
+                # A BaseException: past the handlers below to core.start, the finally ending ffmpeg on the way.
+                if not licence.spend():
+                    raise licence.Over()
 
                 frame = np.frombuffer(raw, dtype=np.uint8).reshape(
                     (height, width, 3)
@@ -384,6 +397,10 @@ def _run_pipe_pipeline(
                 progress.update(1)
 
             detect_executor.shutdown(wait=True)
+            # The job's last check, as after a photo: the last frame's swap may have run out of time and left it
+            # as it came.
+            if not licence.paid():
+                raise licence.Over()
 
         # Graceful shutdown
         writer.stdin.close()
@@ -406,10 +423,13 @@ def _run_pipe_pipeline(
         print(f"[DLC.CORE] In-memory processing error: {e}")
         return False
     finally:
+        if detect_executor is not None:  # already shut down unless the loop was left early
+            detect_executor.shutdown(wait=False, cancel_futures=True)
         for proc in (reader, writer):
             if proc:
                 try:
                     proc.kill()
+                    proc.wait(5)  # gone, and its file let go of, before core.start removes the temp folder
                 except Exception:
                     pass
         writer_log.close()

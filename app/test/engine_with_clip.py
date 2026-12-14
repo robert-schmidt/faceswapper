@@ -1,21 +1,34 @@
-"""The engine with a recorded clip in place of the camera, for the app's tests (e2e.mjs):
-no camera is switched on, and everything else is the real thing.
+"""The engine for the app's tests (e2e.mjs), with the test's own licence server (licence_stand_in.mjs) in place of
+the real one and, when a clip is named, a recorded clip in place of the camera: no camera is switched on, no real
+licence server is asked, the real licence file is not read, and everything else is the real thing.
 
-    python engine_with_clip.py <clip.mp4> --engine
+    python engine_with_clip.py '{"server": ..., "keys": [...], "file": ...}' [<clip.mp4>] --engine
+
+Without a clip (the smoke run on a clean machine) the cameras are the computer's own, as in the app.
 """
+import json
 import os
 import runpy
 import sys
 import time
 
-clip_path = sys.argv.pop(1)
+stand_in = json.loads(sys.argv.pop(1))
+clip_path = sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, root)
 
 import cv2  # noqa: E402
 
 import modules.ui as ui  # noqa: E402
+from modules import licence  # noqa: E402
 from modules.processors.frame import face_swapper as swapper  # noqa: E402
+
+# Set before run.py starts the licence (licence.start reads nothing before then). Only a server on this computer
+# and a licence file the test made a place for: this script never talks to the real server or touches the real file.
+if not (str(stand_in.get("server")).startswith("http://127.0.0.1:") and os.path.isabs(str(stand_in.get("file")))
+        and os.path.abspath(stand_in["file"]) != os.path.abspath(licence.FILE)):
+    sys.exit("engine_with_clip.py: the licence server must be on 127.0.0.1 and the licence file one of the test's")
+licence.SERVER, licence.KEYS, licence.FILE = stand_in["server"], tuple(stand_in["keys"]), stand_in["file"]
 
 
 class Clip:
@@ -52,9 +65,10 @@ def paste(*args, **kwargs):
     return _paste(*args, **kwargs)
 
 
-_paste, _pasted = swapper.paste_swapped_face, []
-swapper.paste_swapped_face = paste
-ui.VideoCapturer = Clip
-ui.get_available_cameras = lambda: ([0], ["Test camera"])
+if clip_path:
+    _paste, _pasted = swapper.paste_swapped_face, []
+    swapper.paste_swapped_face = paste
+    ui.VideoCapturer = Clip
+    ui.get_available_cameras = lambda: ([0], ["Test camera"])
 sys.argv[0] = os.path.join(root, "run.py")
 runpy.run_path(sys.argv[0], run_name="__main__")

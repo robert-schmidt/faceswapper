@@ -5,6 +5,8 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+import licensed  # noqa
+
 
 @contextmanager
 def _patched_core_import_stubs(calls, pipe_result=False):

@@ -11,7 +11,7 @@ import onnxruntime
 
 import modules.globals
 import modules.processors.frame.core
-from modules import imread_unicode, imwrite_unicode
+from modules import imread_unicode, imwrite_unicode, licence
 from modules.core import update_status
 from modules.face_analyser import get_many_faces
 from modules.typing import Frame, Face
@@ -432,6 +432,8 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
 def process_frame(source_face: Face | None, temp_frame: Frame,
                    detected_faces=None) -> Frame:
     """Processes a frame: enhances face if detected."""
+    if not licence.spend(licence.SLACK_S):  # the trial, as in face_swapper.swap_face: alone it is no free feature
+        return temp_frame
     return enhance_face(temp_frame, detected_faces=detected_faces)
 
 

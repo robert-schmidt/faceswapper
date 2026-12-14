@@ -18,6 +18,7 @@ function toast(msg) {
   clearTimeout(toast.t);
   toast.t = setTimeout(() => { t.hidden = true; }, 8000);
 }
+const text = (el, t) => { if (el.textContent !== t) el.textContent = t; };  // always as text: what the engine says is never HTML
 // draws again only what changed: a menu that is open, or a box being typed in, is left alone
 const fresh = (key, value) => { const j = JSON.stringify(value); if (S.drawn[key] === j) return false; S.drawn[key] = j; return true; };
 const opt = (name) => S.a.s.options.find((o) => o.name === name);
@@ -59,6 +60,7 @@ function draw() {
   drawStage();
   drawMore();
   drawSheet();
+  drawLicence();
   update(a.update);
 }
 
@@ -103,18 +105,24 @@ function drawStage() {
   const img = $('#live');
   // ponytail: read for as long as the webcam is on, also with the window minimized (about a tenth of one processor
   // core for pictures nobody sees). If that matters, main.js can tell the page when the window is minimized.
-  if (live && !S.streaming) img.src = `live/stream?${Date.now()}`;  // every picture the engine makes, until it stops
+  if (live && !S.streaming) { img.src = `live/stream?${Date.now()}`; S.pictured = false; }  // every picture the engine makes, until it stops
   if (!live && S.streaming) img.removeAttribute('src');
   S.streaming = live;
-  img.hidden = !live;
-  $('#idle').hidden = live;
+  if (live && img.naturalWidth) S.pictured = true;
+  // The first start of a run waits in the engine for the trial's first seconds (one answer of the licence server):
+  // until a picture comes, the stage says why there is none. Once one came, "checking" (true for a moment at every
+  // chunk) changes nothing here.
+  const waiting = live && !S.pictured && !!s.licence?.checking;
+  img.hidden = !live || waiting;
+  $('#idle').hidden = live && !waiting;
   const say = (el, text) => { if (el.textContent !== text) el.textContent = el.title = text; };  // a screen reader is told once, not twice a second
   say($('#status'), ready ? s.status : '');
   $('#status').classList.toggle('on', live);
   say($('#hardware'), ready ? s.hardware : '');
-  if (live) return;
+  if (live && !waiting) return;
   const lines = a.engine?.lines || [];
-  const idle = S.phase === 'setup' ? ['faceswapper needs a one-time setup', 'It installs Python and its packages by itself, into its own folder.', '<button class="primary" data-view="setup">Open Setup</button>']
+  const idle = waiting ? ['<span class="busy"></span>Checking the licence…', 'The picture appears once the licence server has answered, in a moment.', '']
+    : S.phase === 'setup' ?['faceswapper needs a one-time setup', 'It installs Python and its packages by itself, into its own folder.', '<button class="primary" data-view="setup">Open Setup</button>']
     : S.phase === 'loading' ? ['<span class="busy"></span>Getting ready', a.engine?.fetching ? 'Downloading models that are not on this computer yet (up to about 1 GB on a first start), then loading them.'
       : 'Loading the models, as at every start. Nothing is being downloaded.', `<pre>${esc(lines.at(-1) || '')}</pre>`]
     : S.phase === 'stopped' ? ['The engine is not running', a.engine ? `It ${esc(a.engine.ended)}. The last it said:` : 'It has not been started.',
@@ -253,24 +261,34 @@ function setupSheet() {
     </section>
     <section><h2>Where faceswapper keeps its things</h2>
       <p class="path">${esc(a.data)}</p>
-      <p class="help">Its Python, the models and your settings. The Reactor key, if you use a cloud model, is in the system keychain, not here.</p>
+      <p class="help">Its Python, the models, your settings and, once a code has unlocked this computer, the licence (licence.json), all under your user's name. The Reactor key,
+        if you use a cloud model, is in the system keychain, not here. Deleting the folder does not give a new trial: the trial is counted by the licence server for this
+        computer, and the same code unlocks it again.</p>
       <p class="row"><button data-act="data">Open the folder</button></p>
     </section>
   </div>`;
 }
 function aboutSheet() {
-  const a = S.a;
   return `<div class="sheet-view">
     <div class="row"><div class="mark big" aria-label="faceswapper">faceswapper<i></i></div></div>
     <p class="lead">Real-time face swap for your webcam: choose a face photo, pick your camera, start.</p>
-    <p>This window is a face for the faceswapper program, which does all the work on this computer. Nothing leaves it unless you choose a cloud model under More options, Model,
-      which sends your camera video and face photo to Reactor and is paid from your own account there.</p>
+    <p>This window is a face for the faceswapper program, which does all the work on this computer. Your camera picture and your photos stay on it unless you choose a cloud model
+      under More options, Model, which sends your camera video and face photo to Reactor and is paid from your own account there.</p>
     <p><b>Use it responsibly.</b> Only use a face you have permission to use, say clearly that the video is a face swap, and never use it to deceive or impersonate anyone.</p>
     <p class="row"><button class="primary" data-link="readme">How to use it</button><button data-link="issues">Report a problem</button><button class="quiet" data-link="licence">AGPL-3.0 licence</button></p>
+    <section id="licence" aria-labelledby="licence-h"><h2 id="licence-h">Licence</h2>
+      <p id="licence-state"></p>
+      <div id="licence-code">${codeBox('about-code')}</div>
+      <p class="row" id="licence-links"><button data-link="buy">Get a code</button><button class="quiet" data-link="help">Help</button></p>
+      <p class="help">Every feature can be tried for <span id="licence-total">a few minutes</span> in all; then a code unlocks this computer. The time is counted by
+        the licence server for this computer, so reinstalling faceswapper or deleting its folder does not start the trial again. The check sends a scrambled identifier
+        of this computer, the version of faceswapper, the name of your system and, when you enter one, the code: no pictures, no file names, no account. Once a code has
+        unlocked this computer, faceswapper does not ask again, unless the code has an end date: then it is checked with the licence server at each start.</p>
+    </section>
     <h2>Built on</h2>
     <p>faceswapper is a modified copy of Deep-Live-Cam; the swap itself is their work. uv installs Python and the packages, Electron draws this window.</p>
     <p class="row">${[['original', 'Deep-Live-Cam'], ['repo', 'Source on GitHub'], ['uv', 'uv'], ['electron', 'Electron']].map(([k, name]) => `<button class="quiet" data-link="${k}">${name}</button>`).join('')}</p>
-    <p class="versions">App ${esc(a.app)}${a.s?.version ? `, faceswapper ${esc(a.s.version)}` : ''}.</p>
+    <p class="versions" id="versions"></p>
     <p class="row versions" id="updates">${updateLine()}</p>
   </div>`;
 }
@@ -279,10 +297,132 @@ function drawSheet() {
   sheet.hidden = S.view === 'live';
   document.querySelectorAll('#side [data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === S.view));
   if (S.view === 'live') { delete S.drawn.sheet; return; }
-  const what = S.view === 'setup' ? ['setup', a.setup, a.engine?.on, a.engine?.ended, a.s?.ready, a.s?.version, a.working, a.data] : ['about', a.app, a.s?.version];
-  if (!fresh('sheet', what)) return;
-  sheet.innerHTML = closeX('data-view="live"') + (S.view === 'setup' ? setupSheet() : aboutSheet());
-  log();
+  // About is built once when it opens, and filled in place: its code box is never rebuilt under the keyboard
+  const what = S.view === 'setup' ? ['setup', a.setup, a.engine?.on, a.engine?.ended, a.s?.ready, a.s?.version, a.working, a.data] : ['about'];
+  if (fresh('sheet', what)) {
+    sheet.innerHTML = closeX('data-view="live"') + (S.view === 'setup' ? setupSheet() : aboutSheet());
+    log();
+  }
+  const versions = $('#versions');
+  if (versions) text(versions, `App ${a.app}${a.s?.version ? `, faceswapper ${a.s.version}` : ''}.`);
+}
+
+// ---- the trial and the code. The engine decides (modules/licence.py): the page shows state.licence and passes a typed
+// code on. A page whose dialog was taken away still swaps nothing, because the engine refuses.
+const codeBox = (id) => `<form class="code">
+    <label for="${id}">Code</label>
+    <input id="${id}" name="code" type="text" maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="XXXXX-XXXXX-XXXXX-XXXXX">
+    <button class="primary" name="unlock">Unlock</button>
+  </form>
+  <p class="note said" data-note aria-live="polite"></p>`;
+$('#lock-code').innerHTML = codeBox('lock-field');
+// the field, Unlock and the note of the last check, wherever they are: only what changed is touched. `instead`: a
+// sentence of the dialog's own in place of the note (lock: a Try again that got no answer)
+function fillCode(where, L, instead = '') {
+  const form = $('form.code', where), busy = !!L.busy || !!S.coding;
+  form.unlock.disabled = busy;
+  text(form.unlock, busy ? 'Checking…' : 'Unlock');
+  // the note of the last check, unless it is one from before the dialog last came up by itself (lock) and no code
+  // has been checked since (sendCode): that check was of another code, maybe in another box
+  text($('[data-note]', where), instead || (L.note && L.note !== S.hush ? L.note : ''));
+  if (L.state === 'licensed' && form.code.value) form.code.value = '';
+}
+// the trial's length in About, never rounded up: 150 s is "2 minutes 30 seconds"
+const trialLength = (total) => {
+  const t = Math.max(0, Math.floor(Number(total) || 0)), m = Math.floor(t / 60), r = t % 60;
+  const n = (k, word) => `${k} ${word}${k === 1 ? '' : 's'}`;
+  return t < 120 ? n(t, 'second') : `${n(m, 'minute')}${r ? ` ${n(r, 'second')}` : ''}`;
+};
+function drawLicence() {
+  const L = S.a.s?.licence || null, state = L?.state;
+  const must = state === 'over' || state === 'offline';  // nothing can be swapped: the dialog stays until that changes
+  // "Unlocked. Thank you." as the dialog goes. S.was is the last state the engine said: a look it did not answer in
+  // between changes nothing.
+  if (state === 'licensed' && S.was && S.was !== 'licensed' && L.note) toast(L.note);
+  if (!L || state === 'licensed') S.lockAsked = false;
+  if (L) S.was = state;
+  const line = $('#trial');  // the trial line, which is also "Enter a code"
+  line.hidden = !L || state === 'licensed';
+  if (L) { text($('#trial-text'), L.message); line.title = L.message; }
+  // About's part first, then the dialog: a dialog that goes must not hand the keyboard back to a box hidden after it
+  const part = $('#licence');
+  if (part) {
+    text($('#licence-state'), L ? L.message : 'Shown here once faceswapper is running.');
+    $('#licence-links').hidden = !L;
+    $('#licence-code').hidden = !L || state === 'licensed';
+    if (L) {
+      fillCode($('#licence-code'), L);
+      text($('#licence-total'), trialLength(L.total_s));
+    }
+  }
+  lock(L && (must || S.lockAsked) ? L : null, must);
+}
+// The dialog: up for L, down for null. Up, the rest of the window is inert and the keyboard is in the field; down, the
+// keyboard goes back to where it was, or to the picture when that is no longer to be seen. The X and Escape only
+// while it may be closed (opened from the trial line).
+function lock(L, must) {
+  const box = $('#lock'), up = !!L;
+  // Down only because the engine said nothing (no state answer, or no engine)? Any answer of the engine while it is
+  // down (the trial, a restarted engine) makes its next opening a new one.
+  if (!up) S.lockQuiet = (!box.hidden || S.lockQuiet) && !S.a.s?.licence;
+  if (up === box.hidden) {
+    if (up) S.lockFrom = document.activeElement;  // before inert takes the keyboard away from it
+    if (up && must && !S.lockAsked && !S.lockQuiet) {
+      // Up by itself (the trial ran out, the server could not be reached): nothing from an earlier opening, neither
+      // the code typed then nor what was said about it. A code being typed in About now comes along. Not when it
+      // went down only because the engine did not answer for a while: then it is the same opening, code and all.
+      const about = $('#about-code');
+      $('#lock-field').value = about && about.getClientRects().length ? about.value : '';
+      S.hush = L.note || null;
+    }
+    for (const sel of ['#side', '#stage', '#more']) $(sel).inert = up;
+    box.hidden = !up;
+    if (up) {
+      $('#lock-field').focus();
+    } else {
+      S.retry = S.still = null;
+      // the field just hidden may still count as focused until the next frame: what took the keyboard is checked by name
+      const back = S.lockFrom, seen = (el) => el && el !== document.body && el.isConnected && el.getClientRects().length > 0;
+      if (seen(back)) back.focus();
+      if (!seen(back) || document.activeElement !== back) $('#stage').focus();
+    }
+  }
+  if (!up) return;
+  $('#lock-x').hidden = must;
+  text($('#lock-message'), L.message);
+  // "Try again": only where asking the server again can help (licence.status()["retry"]: not with no licence server
+  // set or no identifier), and while it asks, off and saying so, as Unlock does. "checking" is read only here, while
+  // offline: during the trial it is true for a moment at every chunk.
+  const retry = $('#lock-retry'), field = $('#lock-field'), offline = L.state === 'offline', checking = offline && !!L.checking;
+  retry.hidden = !(offline && L.retry === true);
+  retry.disabled = checking;
+  text(retry, checking ? 'Checking…' : 'Try again');
+  // A Try again that asked and got nothing (offline again) says so, until the state changes, and the keyboard goes
+  // back to it if it was there when pressed and is still where the dialog put it meanwhile (the field, untouched).
+  const r = S.retry, now = JSON.stringify([L.state, L.message, L.checking, L.busy, L.note, L.retry]);
+  if (r && checking) r.asked = true;
+  if (r && (!offline || (r.asked && !checking))) {
+    S.retry = null;
+    if (offline) S.still = now;
+    if (offline && r.focus && !retry.hidden && document.activeElement === field && field.value === r.value) retry.focus();
+  }
+  if (S.still && (S.still !== now || S.coding)) S.still = null;
+  fillCode(box, L, S.still ? 'Still no answer from the licence server.' : '');
+  // a button that went away or turned off (Try again, Unlock pressed with the mouse) would take the keyboard with it
+  const at = document.activeElement;
+  if (!box.contains(at) || at.disabled || at.hidden) $('#lock-field').focus();
+}
+async function sendCode(form) {
+  const value = form.code.value.trim();
+  if (!value) { form.code.focus(); return toast('Type or paste the code first.'); }
+  if (S.coding || S.a.s?.licence?.busy) return;
+  S.coding = true;  // off at once, before the engine's "busy" comes back
+  drawLicence();
+  // The engine took this code (its answer is "busy", the note cleared): what it says next is about this code. Not
+  // before: an old note let through for a moment would be read out as the answer to this one.
+  if (await call('code', { value })) S.hush = null;
+  S.coding = false;
+  drawLicence();
 }
 function log(line) {
   if (line !== undefined) { S.log.push(line); if (S.log.length > 400) S.log.shift(); }
@@ -339,6 +479,16 @@ const ACTS = {
   },
   camera: () => fsw.open('camera'),
   data: () => fsw.open('data'),
+  lock: () => { S.lockAsked = true; drawLicence(); },
+  lockClose: () => { S.lockAsked = false; drawLicence(); },
+  retry: async () => {
+    S.retry = { focus: document.activeElement === $('#lock-retry'), value: $('#lock-field').value };
+    const s = await call('retry');
+    if (!S.retry) return;
+    if (!s) { S.retry = null; return; }  // not asked: the refusal is in a toast
+    S.retry.asked = true;  // the answer is in: offline and not checking now means nothing came
+    drawLicence();
+  },
   update: () => fsw.update('install'),
   checkUpdate: () => fsw.update('check'),
 };
@@ -354,7 +504,7 @@ async function fix(name) {
 
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button');
-  if (!b || b.disabled) return;
+  if (!b || b.disabled || (!$('#lock').hidden && !b.closest('#lock'))) return;  // nothing behind the dialog, also from a script
   const d = b.dataset;
   if (d.view) {
     S.view = d.view;
@@ -381,6 +531,7 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('submit', (e) => {
   e.preventDefault();
+  if (e.target.matches('form.code')) return sendCode(e.target);
   if (e.target.id !== 'key') return;
   const value = e.target.key.value.trim();
   if (!value) return toast('Paste the key into the box first.');
@@ -388,6 +539,10 @@ document.addEventListener('submit', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
+  if (!$('#lock').hidden) {  // the sheet and More options stay as they are under the dialog
+    if (!$('#lock-x').hidden) ACTS.lockClose();
+    return;
+  }
   const sheet = S.view !== 'live';
   if (sheet) S.view = 'live'; else if (S.more) S.more = false; else return;
   draw();
@@ -400,7 +555,7 @@ document.addEventListener('dragleave', (e) => zone(e)?.classList.remove('over'))
 document.addEventListener('drop', (e) => {
   e.preventDefault();
   const z = zone(e);
-  if (!z || z.disabled) return;
+  if (!z || z.disabled || !$('#lock').hidden) return;
   z.classList.remove('over');
   const paths = [...e.dataTransfer.files].map((f) => fsw.pathOf(f)).filter(Boolean);
   if (paths.length) call(z.classList.contains('photo') ? 'photos' : 'target', z.classList.contains('photo') ? { paths } : { path: paths[0] });
@@ -408,6 +563,7 @@ document.addEventListener('drop', (e) => {
 
 // the picture did not come (the engine was busy for a moment): asked for again, as long as the webcam is on
 $('#live').addEventListener('error', () => setTimeout(() => { if (S.streaming) $('#live').src = `live/stream?${Date.now()}`; }, 500));
+$('#live').addEventListener('load', () => { if (S.a && S.streaming && !S.pictured) drawStage(); });  // the first picture: shown at once, not at the next look
 fsw.onLog(log);
 fsw.onUpdate((u) => { if (S.a) { S.a.update = u; update(u); } });
 // asked again half a second after the last answer came: a slow engine is never asked twice at once

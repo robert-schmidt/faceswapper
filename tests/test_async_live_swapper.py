@@ -16,6 +16,7 @@ import numpy as np  # noqa: E402
 from insightface.app.common import Face  # noqa: E402
 from insightface.utils import face_align  # noqa: E402
 
+import licensed  # noqa
 import modules.globals  # noqa: E402
 import modules.processors.frame.face_swapper as face_swapper  # noqa: E402
 

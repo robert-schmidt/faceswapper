@@ -28,6 +28,7 @@ import numpy as np
 import requests
 from PIL import Image, ImageOps
 from PySide6.QtCore import (
+    QEvent,
     QEventLoop,
     QObject,
     QThread,
@@ -83,7 +84,7 @@ from modules.utilities import (
     is_image,
     is_video,
 )
-from modules import imread_unicode
+from modules import imread_unicode, licence
 from modules.video_capture import VideoCapturer
 
 if platform.system() == "Windows":
@@ -534,7 +535,8 @@ def _in_background(work: Callable, then: Callable = lambda _result: None) -> Non
         except Exception as error:
             traceback.print_exc()
             update_status(f"Processing failed: {error}")
-        job.done.emit(result)
+        finally:  # also after a BaseException (a SystemExit, a licence.Over): the window must not stay busy
+            job.done.emit(result)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -551,6 +553,14 @@ def update_status(text: str) -> None:
         # the models load would re-enter the loader that holds its lock and
         # hang the app for good. Qt delivers them once the handler returns.
         _APP.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+
+def _refused() -> bool:
+    """True, having said why on the status line, while the trial or the licence lets nothing start."""
+    if not licence.locked():
+        return False
+    update_status(licence.status()["message"])
+    return True
 
 
 def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
@@ -751,9 +761,16 @@ class MainWindow(QMainWindow):
         self._start_cb = start_cb
         self._destroy_cb = destroy_cb
 
-        self.setWindowTitle(f"{modules.metadata.name} {build_label()}")
+        self._title = f"{modules.metadata.name} {build_label()}"
+        self.setWindowTitle(self._title)
         self.setMinimumWidth(ROOT_WIDTH)
+        self._licence_dialog = None
+        self._licence_auto = False  # the dialog came up by itself (not by "Enter a code")
         self._build()
+        if not modules.globals.engine:  # offscreen there: the desktop app shows the licence, and a modal dialog here would hang it
+            self._licence_timer = QTimer(self)
+            self._licence_timer.timeout.connect(self._licence_tick)
+            self._licence_timer.start(500)
 
     def _build(self) -> None:
         """(Re)creates the window's content from the settings as they are now."""
@@ -769,7 +786,15 @@ class MainWindow(QMainWindow):
         self._status_label.setObjectName("statusLabel")
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status_label.setWordWrap(True)
-        layout.addWidget(self._status_label)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self._status_label, 1)
+        self.btn_code = QPushButton(_("Enter a code"))
+        self.btn_code.setObjectName("secondary")
+        self.btn_code.setToolTip(_("Unlock faceswapper with the code you bought."))
+        self.btn_code.clicked.connect(lambda: self.open_licence())
+        self.btn_code.setVisible(not modules.globals.engine and licence.status()["state"] != "licensed")
+        status_row.addWidget(self.btn_code)
+        layout.addLayout(status_row)
 
         # Stays put while the status line above changes: what to send with a report.
         self._hardware_label = QLabel(hardware_line())
@@ -1060,7 +1085,7 @@ class MainWindow(QMainWindow):
         self._cloud_choices = ["", *cloud.MODELS]
         self.cb_cloud = _Menu()
         self.cb_cloud.setAccessibleName(_("Where the swap is made"))
-        self.cb_cloud.addItem(_("On this computer (free, private)"))
+        self.cb_cloud.addItem(_("On this computer (private, no charge per minute)"))
         for name, model in cloud.MODELS.items():
             self.cb_cloud.addItem(f"{model['name']}: in the cloud, about ${cloud.per_minute(name):.2f} a minute")
         # May be narrower than its longest entry: that one alone made the page wider than the window.
@@ -1167,7 +1192,7 @@ class MainWindow(QMainWindow):
         if not model:
             self.btn_live.setText("3. " + _label("Start webcam", "Live"))
             self._cloud_info.setText(_(
-                "The face is swapped on this computer: free, private, the face only. The cloud "
+                "The face is swapped on this computer: private, no charge per minute, the face only. The cloud "
                 "models in this menu replace the whole person instead, on rented hardware, for money."))
             return
         a_minute = cloud.per_minute(model)
@@ -1616,6 +1641,8 @@ class MainWindow(QMainWindow):
         modules.globals.show_mouth_mask_box = False
 
     def _on_start(self) -> None:
+        if _refused():
+            return
         if _MAPPER is not None and _MAPPER.isVisible():
             update_status("Please complete pop-up or close it.")
             return
@@ -1672,7 +1699,7 @@ class MainWindow(QMainWindow):
     def save_to(self, path: str) -> None:
         """Swaps the chosen file into ``path``, in the background."""
         global _RECENT_OUTPUT_DIR
-        if path:
+        if path and not _refused():
             modules.globals.output_path = path
             _RECENT_OUTPUT_DIR = os.path.dirname(path)
             self._set_busy(True)
@@ -1689,6 +1716,8 @@ class MainWindow(QMainWindow):
             _PREVIEW.show()
 
     def _on_live(self) -> None:
+        if _refused():
+            return
         idx = self.cb_camera.currentIndex()
         if idx < 0 or idx >= len(self._camera_indices):
             update_status("No camera available")
@@ -1745,10 +1774,157 @@ class MainWindow(QMainWindow):
             modules.globals.source_target_map = []
             _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
 
+    def open_licence(self, auto: bool = False) -> None:
+        """The code dialog: by "Enter a code", or by itself (auto) while nothing may be started. One that came up
+        by itself goes by itself once something may be started again (_licence_tick), and shows nothing from an
+        earlier opening: neither the code typed then nor what its check said."""
+        if modules.globals.engine:
+            return
+        if self._licence_dialog is None:
+            self._licence_dialog = LicenceDialog(self)
+        self._licence_auto = auto
+        if auto:
+            self._licence_dialog.forget()
+        self._licence_dialog.refresh()
+        self._licence_dialog.show()
+        self._licence_dialog.raise_()
+        self._licence_dialog.activateWindow()
+        self._licence_dialog.field.setFocus()
+
+    def _licence_tick(self) -> None:
+        """Twice a second: the trial's time in the title, and the code dialog up while nothing may be started."""
+        state = licence.status()
+        trial = state["state"] == "trial"
+        self.setWindowTitle(f"{self._title} - {_(state['message'])}" if trial else self._title)
+        self.btn_code.setVisible(state["state"] != "licensed")
+        dialog = self._licence_dialog
+        shown = dialog is not None and dialog.isVisible()
+        if state["state"] in LicenceDialog.LOCKED and not shown:
+            self.open_licence(auto=True)
+        elif shown and state["state"] == "licensed":
+            dialog.field.clear()
+            dialog.accept()  # closes by itself: everything works again
+            update_status(state["note"] or state["message"])
+        elif shown and self._licence_auto and state["state"] not in LicenceDialog.LOCKED:
+            dialog.accept()  # came up by itself, goes by itself: the trial is back ("Try again" worked)
+            update_status(state["message"])
+        elif shown:
+            dialog.refresh()
+
     def closeEvent(self, event):
         save_switch_states()  # whatever Live chose for this machine after the last save
         self._destroy_cb()
         event.accept()
+
+
+class LicenceDialog(QDialog):
+    """Asks for the code bought from the owner; modules.licence decides, this only shows what it says and hands
+    it the code. Up by itself while the trial is over or its server cannot be reached, and then it cannot be
+    closed: no close button, Escape and the window's X do nothing, and every window behind it is blocked. Opened
+    by "Enter a code" during the trial, it can be. Never in the engine (MainWindow.open_licence)."""
+
+    LOCKED = ("over", "offline")
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setWindowTitle(_("Enter a code"))
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        for hint in (Qt.WindowType.CustomizeWindowHint, Qt.WindowType.WindowTitleHint,
+                     Qt.WindowType.WindowCloseButtonHint):
+            self.setWindowFlag(hint, True)  # the close button is taken off while nothing may be started (refresh)
+        self._closable = True
+        self._quitting = False  # the system's Quit is on its way (eventFilter): reject() then lets it through
+        self._said = ""  # a note of the dialog's own ("Type or paste the code first."), until the next Unlock
+        self._old = None  # the licence's note from an earlier opening, not shown again (forget)
+        layout = QVBoxLayout(self)
+        self._message = QLabel()
+        self._message.setWordWrap(True)
+        layout.addWidget(self._message)
+        label = QLabel(_("Code"))
+        self.field = QLineEdit()
+        self.field.setMaxLength(64)
+        self.field.setPlaceholderText("XXXXX-XXXXX-XXXXX-XXXXX")
+        self.field.setAccessibleName(_("Code"))
+        self.field.setInputMethodHints(Qt.InputMethodHint.ImhNoPredictiveText | Qt.InputMethodHint.ImhNoAutoUppercase)
+        label.setBuddy(self.field)
+        layout.addWidget(label)
+        layout.addWidget(self.field)
+        self._note = QLabel()
+        self._note.setWordWrap(True)
+        self._note.setAccessibleName(_("What the last check said"))
+        layout.addWidget(self._note)
+        row = QHBoxLayout()
+        self.btn_unlock = QPushButton(_("Unlock"))
+        self.btn_unlock.setDefault(True)  # Enter in the field
+        self.btn_unlock.clicked.connect(self._unlock)
+        row.addWidget(self.btn_unlock)
+        for name, text, act in (("btn_buy", "Get a code", lambda: webbrowser.open(licence.status()["buy"])),
+                                ("btn_help", "Help", lambda: webbrowser.open(licence.status()["help"])),
+                                ("btn_retry", "Try again", licence.retry),
+                                ("btn_quit", "Quit", lambda: self.parentWidget().close())):  # as the window's own quit
+            button = QPushButton(_(text))
+            button.setObjectName("secondary")
+            button.setAutoDefault(False)
+            button.clicked.connect(act)
+            setattr(self, name, button)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.refresh()
+
+    def _locked(self) -> bool:
+        return licence.status()["state"] in self.LOCKED
+
+    def _unlock(self) -> None:
+        code = self.field.text()
+        if not code.strip():  # as the page: nothing is sent
+            self._said = "Type or paste the code first."
+            self._note.setText(_(self._said))
+            return
+        self._said, self._old = "", None
+        licence.enter(code)
+
+    def forget(self) -> None:
+        """Opened by itself: an earlier opening's code and the note its check left are not shown again."""
+        self.field.clear()
+        self._said, self._old = "", licence.status()["note"]
+
+    def refresh(self) -> None:
+        state = licence.status()
+        closable = state["state"] not in self.LOCKED
+        if closable != self._closable:
+            self._closable = closable
+            shown = self.isVisible()
+            self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, closable)  # hides the dialog: shown again
+            if shown:
+                self.show()
+        self._message.setText(_(state["message"]))
+        self._note.setText(_(self._said or ("" if state["note"] == self._old else state["note"])))
+        self.btn_unlock.setEnabled(not state["busy"])
+        self.btn_unlock.setText(_("Checking…") if state["busy"] else _("Unlock"))
+        self.btn_retry.setVisible(state["state"] == "offline" and state["retry"])  # not where it cannot help
+        self.btn_retry.setEnabled(not state["checking"])
+        self.btn_retry.setText(_("Checking…") if state["checking"] else _("Try again"))
+
+    # The system's Quit (Cmd+Q, the Dock, logging out) first closes the active modal window, which asks reject():
+    # refused while locked, it would call off the whole quit. A filter on the application, only while the dialog
+    # is shown (one left on would see every event of the program), notes that a Quit is on its way.
+    def showEvent(self, event) -> None:
+        self._quitting = False
+        QApplication.instance().installEventFilter(self)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        QApplication.instance().removeEventFilter(self)
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Quit:
+            self._quitting = True
+        return False
+
+    def reject(self) -> None:  # Escape, and the window's X (QDialog.closeEvent asks this)
+        if not self._locked() or self._quitting:
+            super().reject()
 
 
 def _update_tumbler(var: str, value: bool) -> None:
@@ -1780,6 +1956,7 @@ class PreviewWindow(QWidget):
         self._slider.setRange(0, 0)
         self._slider.valueChanged.connect(self.refresh_frame)
         layout.addWidget(self._slider)
+        self._licence_poll = False  # a redraw is due once the trial's first seconds are in (refresh_frame)
 
     def init_for_target(self) -> None:
         if is_image(modules.globals.target_path):
@@ -1790,8 +1967,25 @@ class PreviewWindow(QWidget):
             self._slider.setValue(0)
             self._slider.show()
 
+    def _licence_again(self) -> None:
+        self._licence_poll = False
+        if self.isVisible():
+            self.refresh_frame(self._slider.value())
+
     def refresh_frame(self, frame_number: int = 0) -> None:
         if not (modules.globals.source_path and modules.globals.target_path):
+            return
+        # On the window's thread: spend() must not wait here for the run's first seconds (up to about 6 s, a
+        # frozen window). It asks; while the answer is on its way the frame is drawn when it comes.
+        if not licence.spend(wait=False):  # the trial is used up: no swap is drawn
+            state = licence.status()
+            if state["checking"]:
+                update_status(licence.CHECKING)
+                if not self._licence_poll:
+                    self._licence_poll = True
+                    QTimer.singleShot(250, self._licence_again)
+            else:
+                update_status(state["message"])
             return
         update_status("Processing...")
         temp_frame = get_video_frame(modules.globals.target_path, frame_number)
@@ -1917,6 +2111,15 @@ class _ProcessingWorker(QThread):
         self._stop = stop_event
         self._fps = camera_fps
 
+    def _out_of_time(self, slack: float = 0.0) -> bool:
+        """True once the trial is used up, having ended the session (the window closes, as when the camera goes
+        silent). The picture at hand is then never shown: without its swap it would be the real face."""
+        if licence.spend(slack):
+            return False
+        update_status(licence.status()["message"])
+        self._stop.set()
+        return True
+
     def run(self) -> None:
         from modules.processors.frame.face_swapper import LIVE_THREAD, forget_faces, occlusion_mask_ready
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
@@ -1949,6 +2152,8 @@ class _ProcessingWorker(QThread):
                 shot = self._cq.get(timeout=0.05)
             except queue.Empty:
                 continue
+            if self._out_of_time():
+                break
             got_at = time.perf_counter()
             # A bare frame (no camera time with it) counts as shot now.
             frame, shot_at = shot if isinstance(shot, tuple) else (shot, got_at)
@@ -2123,6 +2328,9 @@ class _ProcessingWorker(QThread):
                     traceback.print_exc()
                     update_status(f"The webcam picture is shown without the swap: {error} "
                                   "(details in the console)")
+
+            if self._out_of_time(licence.SLACK_S):  # a swap above may have run out of time and left the real face
+                break
 
             current_time = time.time()
             frame_count += 1
@@ -2613,6 +2821,8 @@ class LiveMapperDialog(QDialog):
         self.set_status("All mappings cleared!")
 
     def _on_submit(self) -> None:
+        if _refused():
+            return
         if has_valid_map():
             simplify_maps()
             self.set_status("Mappings successfully submitted!")

@@ -11,6 +11,7 @@
   <div class="mark" aria-label="faceswapper">faceswapper<i></i></div>
   <div id="steps"></div>
   <footer>
+    <button id="trial" data-act="lock" hidden><span id="trial-text"></span><small>Enter a code</small></button>
     <button id="update" data-act="update" hidden>Restart to update</button>
     <button id="morebtn" data-act="more" aria-expanded="false" aria-controls="more">More options</button>
     <button class="quiet" data-view="setup" title="Setup: what faceswapper needs on this computer">Setup</button>
@@ -24,6 +25,17 @@
   <div id="sheet" hidden></div>
 </main>
 <aside id="more" aria-label="More options" hidden></aside>
+<!-- The code dialog (modules/licence.py decides; this only shows what it says): over everything but the toast -->
+<div id="lock" hidden>
+  <div class="lock-box" role="dialog" aria-modal="true" aria-labelledby="lock-title" aria-describedby="lock-message">
+    <h2 id="lock-title">Unlock faceswapper</h2>
+    <p id="lock-message"></p>
+    <div id="lock-code"></div>
+    <div class="row"><button data-link="buy">Get a code</button><button class="quiet" data-link="help">Help</button><button id="lock-retry" data-act="retry" hidden>Try again</button></div>
+    <!-- last, so the keyboard meets it after the field and the buttons -->
+    <button class="quiet icon close" id="lock-x" data-act="lockClose" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+</div>
 <div id="toast" role="status" hidden></div>
 <script src="app.js"></script>
 </body>

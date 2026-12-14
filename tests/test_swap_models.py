@@ -15,6 +15,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from insightface.utils import face_align  # noqa: E402
 
+import licensed  # noqa
 import modules.processors.frame.face_swapper as face_swapper  # noqa: E402
 
 

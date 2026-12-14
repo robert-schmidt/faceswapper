@@ -33,7 +33,7 @@ from PySide6.QtWidgets import QGroupBox, QLabel
 
 import modules.globals
 import modules.ui as ui
-from modules import imread_unicode
+from modules import imread_unicode, licence
 from modules.utilities import is_image, is_video
 
 # The window's controls the app offers, by their names in MainWindow. Not here:
@@ -47,6 +47,10 @@ SLIDERS = ("s_transparency", "s_sharpness", "s_mouth")
 BUTTONS = {"start": "btn_live", "reset": "btn_reset", "forget": "btn_cloud_forget", "key": "btn_cloud_key",
            "swap": "btn_swap", "random": "btn_random_face", "photos": "btn_select_source",
            "target": "btn_select_target", "save": "btn_start"}
+# The licence dialog's requests: no button of the window. Answered at once on the door's thread, so also while a
+# file is being swapped, a click is being worked on, or the window does not exist yet (licence.enter and
+# licence.retry only start a request in the background).
+LICENCE = ("code", "retry")
 # The window's words name its preview window; the app has a Stop button instead.
 WORDS = (("Close the preview window to stop.", "Click Stop to end it."),
          ("close the preview window, then click Start webcam", "click Stop, then Start webcam"),
@@ -162,14 +166,22 @@ def _look() -> None:
 
 
 def _state() -> bytes:
-    text = json.dumps({**_STATE, "status": _STATUS, "watched": bool(_WATCHERS)})  # the last two as they are this instant
+    # The last three as they are this instant; the licence also before the window exists.
+    text = json.dumps({**_STATE, "status": _STATUS, "watched": bool(_WATCHERS), "licence": licence.status()})
     for theirs, ours in WORDS:
         text = text.replace(theirs, ours)
     return text.encode()
 
 
 def _do(what: str, said: dict) -> None:
-    """One click on the window."""
+    """One click on the window, or one of LICENCE (which needs no window, and may come from another thread)."""
+    if what == "code":
+        code = said.get("value")
+        if not isinstance(code, str) or len(code) > 64:
+            raise ValueError(licence.REFUSED["unknown_code"])
+        return licence.enter(code)
+    if what == "retry":
+        return licence.retry()
     main = ui._MAIN
     if what == "stop":
         if ui._WEBCAM_PREVIEW is not None:
@@ -357,14 +369,18 @@ class _Door(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self._asked() != "call":
             return self._answer(404, b"{}")
-        if _CALLER is None:
-            return self._answer(503, b'{"error": "Still loading."}')
         try:
             size = int(self.headers.get("Content-Length") or 0)
             said = json.loads(self.rfile.read(size)) if 0 < size <= 1 << 20 else {}
             if not isinstance(said, dict):
                 raise ValueError("Not a request.")
-            _on_window(lambda: (_do(str(said.get("do")), said), _look()))
+            what = str(said.get("do"))
+            if what in LICENCE:
+                _do(what, said)
+            elif _CALLER is None:
+                return self._answer(503, b'{"error": "Still loading."}')
+            else:
+                _on_window(lambda: (_do(what, said), _look()))
             self._answer(200, _state())
         except ValueError as error:  # also what json.loads raises
             self._answer(400, json.dumps({"error": str(error)}).encode())

@@ -26,6 +26,7 @@ except ImportError:
 import modules.globals
 import modules.metadata
 import modules.ui as ui
+from modules import licence
 from modules.processors.frame.core import get_frame_processors_modules, process_video_in_memory
 from modules.utilities import has_image_extension, is_image, is_video, detect_fps, create_video, extract_frames, get_temp_frame_paths, restore_audio, create_temp, move_temp, clean_temp, normalize_output_path
 
@@ -35,6 +36,8 @@ if HAS_TORCH and 'ROCMExecutionProvider' in modules.globals.execution_providers:
 warnings.filterwarnings('ignore', category=FutureWarning, module='insightface')
 if HAS_TORCH:
     warnings.filterwarnings('ignore', category=UserWarning, module='torchvision')
+
+_code = None  # --code, read by parse_args()
 
 
 def parse_args() -> None:
@@ -62,6 +65,7 @@ def parse_args() -> None:
     program.add_argument('--det-size', help='face detection input size (160, 320, or 640)', dest='det_size', type=int, default=modules.globals.DEFAULT_DET_SIZE, choices=[160, 320, 640])
     program.add_argument('-v', '--version', action='version', version=f'{modules.metadata.name} {modules.metadata.version}')
     program.add_argument('--engine', help=argparse.SUPPRESS, dest='engine', action='store_true', default=False)  # the desktop app (app/) starts this
+    program.add_argument('--code', help='unlock faceswapper with the code you bought', dest='code')
 
     # register deprecated args
     program.add_argument('-f', '--face', help=argparse.SUPPRESS, dest='source_path_deprecated')
@@ -71,6 +75,8 @@ def parse_args() -> None:
 
     args = program.parse_args()
 
+    global _code
+    _code = args.code
     modules.globals.source_paths = args.source_path or []
     modules.globals.source_path = modules.globals.source_paths[0] if modules.globals.source_paths else None
     modules.globals.target_path = args.target_path
@@ -223,6 +229,43 @@ def update_status(message: str, scope: str = 'DLC.CORE') -> None:
         ui.update_status(message)
 
 def start() -> None:
+    """Saves the swapped file. Refused while the trial or the licence lets nothing start. A job the trial ends
+    half way (licence.Over, raised by the frame loops) leaves nothing behind: an unswapped or half-swapped file
+    must not pass for the result."""
+    if licence.locked():
+        update_status(licence.status()['message'])
+        if modules.globals.headless:
+            sys.exit(3)
+        return
+    try:
+        _process()
+    except licence.Over:
+        _cut_short()
+
+
+def _cut_short() -> None:
+    """Removes what a job cut by the trial left: a video's temp folder, with the frames and the half-made video
+    in it, also with "Keep the working files". A video's output is only written once every frame is done, so it
+    is never there; a photo removes the copy it made itself (see _process) and never made a temp folder, so a
+    folder of that name beside it is the user's own and stays."""
+    from modules.utilities import get_temp_directory_path
+    if modules.globals.target_path and not has_image_extension(modules.globals.target_path):
+        folder = get_temp_directory_path(modules.globals.target_path)
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            os.rmdir(os.path.dirname(folder))  # the "temp" folder beside the target, only when it is empty now
+        except OSError:
+            pass
+    state = licence.status()
+    # "The trial ended" only when it did: a job is also stopped by a server that could not be reached, or by
+    # one too slow to grant the first seconds; the state's own sentence then says which.
+    said = 'The trial ended before this file was finished.' if state['state'] == 'over' else 'The job stopped.'
+    update_status(f"{said} Nothing was saved. {state['message']}")
+    if modules.globals.headless:
+        sys.exit(3)
+
+
+def _process() -> None:
     """Start processing with performance monitoring."""
     import time
     
@@ -237,14 +280,25 @@ def start() -> None:
     if has_image_extension(modules.globals.target_path):
         if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(modules.globals.target_path, destroy):
             return
+        if not licence.spend():
+            raise licence.Over()
+        copied = False
         try:
             shutil.copy2(modules.globals.target_path, modules.globals.output_path)
+            copied = True
         except Exception as e:
             print("Error copying file:", str(e))
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
-            release_resources()
+        try:
+            for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+                update_status('Progressing...', frame_processor.NAME)
+                frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
+                release_resources()
+            if not licence.paid():  # the swap ran out of time on this photo and left it as it was: not saved
+                raise licence.Over()  # as if swapped (the time since its last spend() costs GAP_S at most)
+        except licence.Over:
+            if copied and os.path.isfile(modules.globals.output_path):  # not copied: maybe the target itself
+                os.remove(modules.globals.output_path)
+            raise
         if is_image(modules.globals.target_path):
             elapsed = time.time() - start_time
             update_status(f'Processing to image succeed! (Time: {elapsed:.2f}s)')
@@ -391,6 +445,19 @@ def destroy(to_quit=True) -> None:
 
 def run() -> None:
     parse_args()
+    # Exit status 3: the licence or the trial let nothing run.
+    if _code:  # sent even on a computer already unlocked: it may replace a licence with an end date
+        unlocked, said = licence.activate(_code)
+        print(said)
+        if not unlocked:
+            licence.start(wait=8)  # a licence file already there, or trial time left, still lets the run go on
+            if licence.locked():
+                sys.exit(3)
+    licence.start(wait=8 if modules.globals.headless else 0)  # the windows say "Checking the licence…" meanwhile
+    if modules.globals.headless and licence.locked():  # before any model is loaded
+        state = licence.status()  # still asking after the wait: the server was not reached in time
+        print(licence.OFFLINE if state['state'] == 'checking' else state['message'])
+        sys.exit(3)
     if modules.globals.engine:
         from modules import engine
         engine.open_door()  # the app is answered "still loading" while the models download and load below

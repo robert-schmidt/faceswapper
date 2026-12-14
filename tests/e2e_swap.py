@@ -16,6 +16,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
 
+import licensed  # noqa
 import modules.globals  # noqa: E402
 from modules.core import decode_execution_providers  # noqa: E402
 

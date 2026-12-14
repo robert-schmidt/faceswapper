@@ -26,7 +26,7 @@ button.icon svg { width: 18px; height: 18px; fill: none; stroke: currentColor; s
 .close { position: fixed; top: 12px; right: 12px; z-index: 1; }  /* fixed: it stays put while a sheet scrolls */
 .mac .close { top: 34px; }
 * { scrollbar-width: thin; scrollbar-color: #2c3242 transparent; }
-select, input[type=password] { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; }
+select, input[type=password], input[type=text] { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; }
 input[type=range] { width: 100%; accent-color: var(--text); }
 pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--mute); }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -74,6 +74,11 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 #morebtn { flex: 1; text-align: left; }
 #morebtn[aria-expanded=true], #side footer button.on { color: var(--text); background: var(--raise); border-color: #3a4154; }
 #update { flex-basis: 100%; text-align: left; margin-bottom: 6px; border-color: var(--amber); color: var(--amber); }
+/* the trial line, which is also "Enter a code": two lines at most, so a long sentence does not push the buttons around */
+#trial { flex-basis: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; text-align: left; margin-bottom: 6px; }
+#trial span { font-size: 13px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+#trial small { color: var(--mute); font-size: 12.5px; white-space: nowrap; }
+#trial:hover small { color: var(--text); }
 
 /* the picture */
 #stage { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) auto auto; gap: 10px; padding: 22px 26px 16px; min-width: 0; min-height: 0; outline: none; }
@@ -130,6 +135,22 @@ pre { font: 12px/1.55 ui-monospace, "SF Mono", Consolas, monospace; white-space:
 #fixlog { max-height: 220px; overflow-y: auto; background: #06070a; border-radius: 8px; padding: 10px 12px; }
 .path { font: 13px/1.5 ui-monospace, "SF Mono", Consolas, monospace; color: var(--mute); overflow-wrap: anywhere; }
 .versions { color: var(--mute); font-size: 13px; }
+
+/* the code dialog: over the whole window and under the toast; what is behind it is inert (app.js, lock) */
+#lock { position: fixed; inset: 0; z-index: 4; display: grid; place-items: center; padding: 16px; background: #05060ad9; -webkit-app-region: drag; }
+.lock-box { position: relative; width: min(460px, 100%); max-height: 100%; overflow-y: auto; display: grid; gap: 14px; padding: 24px 24px 20px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 24px 70px #000c; -webkit-app-region: no-drag; }
+.lock-box h2 { font: 700 20px/1.2 var(--ui); letter-spacing: -.02em; padding-right: 36px; }
+#lock .close { position: absolute; top: 14px; right: 14px; }
+/* the code box, in the dialog and in About */
+form.code { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; max-width: 460px; }
+form.code label { grid-column: 1 / -1; font-size: 13px; }
+form.code input { font-family: ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .03em; }
+form.code button { min-width: 96px; }
+#lock-code, #licence-code { display: grid; gap: 10px; }
+/* an empty note stays in place (a live region has to be there before it speaks) and takes no room */
+#lock-code [data-note]:empty, #licence-code [data-note]:empty { margin-top: -10px; }
+#licence-state { font-weight: 600; }
 
 #toast { pointer-events: none; position: fixed; right: 20px; top: 20px; z-index: 5; max-width: 440px; background: var(--raise); border: 1px solid var(--line); border-left: 2px solid var(--amber); border-radius: 8px; padding: 10px 14px; box-shadow: 0 10px 30px #0009; }
 

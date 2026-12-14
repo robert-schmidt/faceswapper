@@ -27,7 +27,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from modules import imread_unicode
+from modules import imread_unicode, licence
 
 # Per second of session, from https://api.reactor.inc/pricing on 2026-12-13.
 # ponytail: fixed here; read that endpoint at start if the prices move often.
@@ -240,6 +240,12 @@ async def _session(model: str, api_key: str, photo: str, frames: "queue.Queue", 
     asked = time.monotonic()
     try:
         picture = _photo(photo)  # before anything is paid for
+        # The trial's first seconds, before Reactor is paid: spend() may wait for them (up to about 6 s), and
+        # on a thread of its own, not this loop, which a wait would stall. Once granted, the loop's spend()
+        # below never waits.
+        if not await asyncio.to_thread(licence.spend):
+            why = licence.status()["message"]
+            return
         await reactor.connect()
         began = told = time.monotonic()  # ready: billed from here, before any picture
         say(f"Connected: paid from now (about ${per_minute(model):.2f} a minute). The first picture follows...")
@@ -253,6 +259,9 @@ async def _session(model: str, api_key: str, photo: str, frames: "queue.Queue", 
             # soonest), so its own stop can come first and look like a lost connection.
             if now - began >= limit or (gone and now - asked >= limit - 5):
                 why = f"Stopped after {minutes} minutes, the limit set under More options."
+                break
+            if not licence.spend():  # the trial is used up: ended as at the limit, in the finally below
+                why = licence.status()["message"]
                 break
             if heard["failed"]:
                 why = f"The cloud model stopped: {heard['failed']}."

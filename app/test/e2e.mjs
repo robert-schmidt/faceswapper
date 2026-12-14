@@ -7,6 +7,13 @@
 // about 700 MB into a temp folder (deleted afterwards) and swaps a face with what it installed. Needs wheels/ (npm run wheel).
 // With FACESWAPPER_APP_E2E_SMOKE=1 (the "app" workflow: a clean Windows and a clean Mac machine) it needs no clip, no photo and
 // no checkout's venv: the app installs everything, downloads the models, starts the real engine, and quits. No camera is opened.
+// The licence server is always the test's own (licence_stand_in.mjs, on this computer, with a key pair made for the run), and
+// the licence file is one in the test's folder: no run of this test asks the real server or reads this computer's licence.
+// Every scenario has an hour of trial; "trial" has a few seconds, runs them out during Live and unlocks with a code,
+// "again" starts the app once more to find it still unlocked, and "down" has a server that grants no seconds at all
+// (the first start waits for them and swaps nothing, Try again, a file save that stops and saves nothing).
+// The run as it is done on the owner's Mac, with a hidden window and no keychain:
+//   cd app && FACESWAPPER_APP_SHOTS=<folder> PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring node test/e2e.mjs <clip> <photo>
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -28,11 +35,25 @@ const electron = createRequire(import.meta.url)('electron');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'faceswapper-app-e2e-'));
 const shots = process.env.FACESWAPPER_APP_SHOTS || path.join(tmp, 'shots');
 fs.mkdirSync(shots, { recursive: true });
-const env = (name, more = {}) => {
-  const e = { ...process.env, FACESWAPPER_APP_DATA: path.join(tmp, name), FACESWAPPER_APP_DRIVE: path.join(here, 'drive.js'), FACESWAPPER_APP_HIDE: '1',
+// the licence server: the stand-in, in a process of its own (the scenarios below wait for the app with spawnSync)
+const standIn = spawn(process.execPath, [path.join(here, 'licence_stand_in.mjs'), '15'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const heard = [];  // its first line, then one per request it answered
+standIn.stdout.setEncoding('utf8');
+let part = '';
+standIn.stdout.on('data', (b) => { const lines = (part + b).split('\n'); part = lines.pop(); for (const l of lines) heard.push(JSON.parse(l)); });
+for (const t = Date.now(); !heard.length; await new Promise((done) => setTimeout(done, 50))) {
+  if (Date.now() - t > 10000 || standIn.exitCode !== null) { console.log('e2e FAILED: the licence stand-in did not start'); process.exit(1); }
+}
+const licence = heard[0];
+const answered = async (trial) => { await new Promise((done) => setTimeout(done, 300)); return heard.slice(1).filter((h) => h.trial === trial).length; };
+// home: the app's data folder, which holds the licence file too (as the real one is in the app's folder); trial: long or short
+const env = (name, more = {}, { home = name, trial = 'long' } = {}) => {
+  const e = { ...process.env, FACESWAPPER_APP_DATA: path.join(tmp, home), FACESWAPPER_APP_DRIVE: path.join(here, 'drive.js'), FACESWAPPER_APP_HIDE: '1',
     FACESWAPPER_APP_SHOTS: shots, FACESWAPPER_APP_SCENARIO: name,
     PYTHON_KEYRING_BACKEND: 'keyring.backends.null.Keyring', ...more };  // the engine never opens this computer's keychain
-  if (!smoke) Object.assign(e, { FACESWAPPER_APP_FACE: face, FACESWAPPER_APP_ENGINE: JSON.stringify([path.join(here, 'engine_with_clip.py'), clip]) });
+  const stand = JSON.stringify({ server: `${licence.url}/${trial}`, keys: [licence.key], file: path.join(tmp, home, 'licence.json') });
+  e.FACESWAPPER_APP_ENGINE = JSON.stringify([path.join(here, 'engine_with_clip.py'), stand, ...(smoke ? [] : [clip])]);
+  if (!smoke) e.FACESWAPPER_APP_FACE = face;
   delete e.REACTOR_API_KEY;  // never a real key in this test
   return e;
 };
@@ -41,7 +62,8 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 const gone = async (pid, ms) => { for (const t = Date.now(); Date.now() - t < ms;) { if (!alive(pid)) return true; await new Promise((r) => setTimeout(r, 250)); } return !alive(pid); };
 // the test's app-data folders (up to 2 GB after an install) go when it ends; the screenshots stay
 const tidy = () => {
-  for (const name of ['use', 'early', 'crash', 'fresh', 'install', 'smoke']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') try { fs.rmSync(path.join(tmp, name), { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }); } catch { /* Windows: an engine that is still ending holds its files */ }
+  standIn.kill();
+  for (const name of ['use', 'early', 'crash', 'fresh', 'install', 'smoke', 'trial', 'down']) if (name !== 'install' || process.env.FACESWAPPER_APP_E2E_INSTALL !== 'keep') try { fs.rmSync(path.join(tmp, name), { recursive: true, force: true, maxRetries: 20, retryDelay: 500 }); } catch { /* Windows: an engine that is still ending holds its files */ }
   try { fs.rmdirSync(tmp); } catch { /* it holds the screenshots or the kept install */ }
 };
 // the copies of the models onnxruntime keeps in the temp folder on a Mac, by the engine that made them
@@ -57,6 +79,8 @@ if (smoke) {
   if (!engine || !(await gone(engine, 60000))) fail(`the engine (${engine}) is still running after the app quit`);
   if (left(engine).length) fail(`the engine left ${left(engine).length} model copies in the temp folder`);
   console.log('e2e ✓ after the app quit the engine is gone');
+  if (!(await answered('long'))) fail('the engine never asked the licence stand-in');
+  console.log('e2e ✓ the licence was asked of the stand-in on this computer, not of a real server');
   tidy();
   console.log('e2e ok (a clean machine)');
   process.exit(0);
@@ -98,6 +122,34 @@ r = spawnSync(electron, [path.join(here, '..')], { env: env('fresh', { FACESWAPP
 console.log(said(r.stdout));
 if (r.status !== 0) fail('the first start', r.stderr);
 if (fs.existsSync(path.join(tmp, 'fresh', 'env'))) fail('something was installed though the answer was no');
+
+// 3a. a licence server that grants no seconds: nothing is swapped, nothing is saved, and nothing is counted
+r = spawnSync(electron, [path.join(here, '..')], { env: env('down', {}, { trial: 'down' }), encoding: 'utf8', timeout: 300000 });
+console.log(said(r.stdout));
+if (r.status !== 0) fail('a licence server that grants nothing', r.stderr);
+pid = +(/e2e engine pid (\d+)/.exec(r.stdout) || [])[1];
+if (!pid || !(await gone(pid, 5000))) fail(`the engine (${pid}) is still running after the app quit`);
+if (left(pid).length) fail(`the engine left ${left(pid).length} model copies in the temp folder`);
+await answered('down');  // the stand-in's lines, read once spawnSync lets this process listen again
+const down = heard.slice(1).filter((h) => h.trial === 'down');
+if (down.some((h) => h.grant > 0) || down.filter((h) => h.answer === 'failed').length < 2) fail(`the server that grants nothing was asked: ${JSON.stringify(down)}`);
+console.log(`e2e ✓ that server was asked for seconds ${down.filter((h) => h.answer === 'failed').length} times (Live, the save) and granted none`);
+
+// 3b. a trial of a few seconds runs out during Live; a wrong code, then the right one; then the app again, still unlocked
+r = spawnSync(electron, [path.join(here, '..')], { env: env('trial', { FACESWAPPER_APP_CODE: licence.code }, { trial: 'short' }), encoding: 'utf8', timeout: 600000 });
+console.log(said(r.stdout));
+if (r.status !== 0) fail('the trial', r.stderr);
+pid = +(/e2e engine pid (\d+)/.exec(r.stdout) || [])[1];
+if (!pid || !(await gone(pid, 5000))) fail(`the engine (${pid}) is still running after the app quit`);
+if (!fs.existsSync(path.join(tmp, 'trial', 'licence.json'))) fail('the code was accepted, but no licence file was written');
+const before = await answered('short');
+r = spawnSync(electron, [path.join(here, '..')], { env: env('again', {}, { home: 'trial', trial: 'short' }), encoding: 'utf8', timeout: 300000 });
+console.log(said(r.stdout));
+if (r.status !== 0) fail('the start after the code', r.stderr);
+if ((await answered('short')) !== before) fail('started again with a good licence file, the engine still asked the licence server');
+console.log('e2e ✓ started again, the licence file alone unlocked it: the licence server was not asked');
+pid = +(/e2e engine pid (\d+)/.exec(r.stdout) || [])[1];
+if (!pid || !(await gone(pid, 5000))) fail(`the engine (${pid}) is still running after the app quit`);
 
 // 4. on request: the real install, through the Setup button, and a swap on what it installed
 if (process.env.FACESWAPPER_APP_E2E_INSTALL) {

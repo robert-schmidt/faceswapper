@@ -21,6 +21,7 @@ import onnx  # noqa: E402
 import onnxruntime  # noqa: E402
 from onnx import TensorProto, helper, numpy_helper  # noqa: E402
 
+import licensed  # noqa
 import modules.globals  # noqa: E402
 import modules.processors.frame.face_enhancer as face_enhancer  # noqa: E402
 import modules.processors.frame.face_swapper as face_swapper  # noqa: E402
@@ -530,9 +531,9 @@ class CoveredFaceTest(unittest.TestCase):
 
         self.note(200, mask=a_corner_of_the_mouth_part_hidden)
         self.assertTrue(self.completed())
-        for _second in range(10):                                   # a hand resting at the mouth, little hidden,
-            self.clock[0] += 1.0                                    # however long: its best stands
-            see(120, 0.95)
+        for _second in range(10):                                   # a hand resting at the mouth, little hidden
+            self.clock[0] += 1.0                                    # (within half of COVER_MISSING: no longer covered),
+            see(120, 0.97)                                          # however long: its best stands
         self.assertEqual(whole[0]["shown"], 1.0)
         self.assertFalse(self.completed())
         see(200, 0.9)                                               # over the mouth and a tenth missing: covered
@@ -614,6 +615,98 @@ class CoveredFaceTest(unittest.TestCase):
             self.note(200, then, mask=mask)
             self.assertEqual(face_swapper._WHOLE[False][0]["covered"], covered, case)
             self.assertEqual(self.completed(then), covered, case)
+
+    def test_a_quick_turn_whose_last_readings_stop_short_of_far_aside_is_not_taken_for_covered(self):
+        less = lambda *_a: self.showing(0.9, hand=False)  # noqa: E731
+        whole = face_swapper._WHOLE[False]
+
+        def nose_and_mouth_hidden(*_a):  # a hand from just above the nose down
+            alpha = np.full((128, 128), 255, np.uint8)
+            alpha[64:] = 0
+            return alpha
+
+        def nose_hidden(left=False):  # the nose past the cheek's outline, the far eye still showing
+            def mask(*_a):
+                alpha = np.full((128, 128), 255, np.uint8)
+                alpha[62:82, slice(None, 68) if left else slice(60, None)] = 0
+                return alpha
+            return mask
+
+        # Each case: the remembered view, the last looks with the eyes and the
+        # nose in the open (showing less, so they do not replace it), then
+        # this frame. A quick turn with noisy key points: the last two
+        # readings stop just short of ASIDE, and this frame is far past it
+        # with the far eye or the nose hidden and the mouth's near corner in
+        # the open: the head's own outline, to either side. A hand over the
+        # nose and the mouth hides that corner too: a face at 35 degrees with
+        # its nose guessed further out is still covered.
+        for case, (remembered, last, then, mask, covered) in enumerate((
+                (0.26, 0.33, 0.5, self.side_hidden(), False),
+                (-0.26, -0.33, -0.5, self.side_hidden(left=True), False),
+                (0.26, 0.33, 0.5, nose_hidden(), False),
+                (-0.26, -0.33, -0.5, nose_hidden(left=True), False),
+                (0.3, 0.3, 0.45, nose_and_mouth_hidden, True),
+                (-0.3, -0.3, -0.45, nose_and_mouth_hidden, True))):
+            face_swapper.forget_faces()
+            self.note(50, self.nose_aside(remembered))
+            for _frame in range(2):
+                self.note(120, self.nose_aside(last), mask=less)
+            self.assertEqual(self.picture(whole[0]["crop"]), 50, case)
+            there, before = whole[0]["asides"]
+            self.assertAlmostEqual(there, before, delta=1e-6, msg=case)
+            if not covered:
+                self.assertLess(abs(there), face_swapper.ASIDE, case)
+                self.assertLessEqual(abs(there - face_swapper._aside(whole[0]["layout"])), face_swapper.TURNED, case)
+            else:
+                self.assertGreater(abs(there), face_swapper.ASIDE - face_swapper.ASIDE_TURNING, case)
+            self.note(200, self.nose_aside(then), mask=mask)
+            self.assertEqual(whole[0]["covered"], covered, case)
+            self.assertEqual(self.completed(self.nose_aside(then)), covered, case)
+
+    def covering(self, share, kps=None):
+        """A mask with a corner of the mouth hidden (something resting there)
+        and about ``share`` of the face's middle showing in all."""
+        kps = self.kps if kps is None else kps
+        alpha = np.full((128, 128), 255, np.uint8)
+        M = self.align.estimate_norm(kps, 128)
+        x, y = np.rint(kps[4] @ M[:, :2].T + M[:, 2]).astype(int)
+        alpha[y - 3:y + 4, x - 3:x + 4] = 0
+        middle = face_swapper._face_middle()
+        alpha = np.uint8(np.rint(alpha * (share * middle.sum() / float((alpha / 255.0 * middle).sum()))))
+        return lambda *_a: alpha
+
+    def test_a_resting_cover_read_about_at_the_limit_stays_covered(self):
+        whole = face_swapper._WHOLE[False]
+        self.note(50)
+        best, limit = whole[0]["shown"], face_swapper.COVER_MISSING
+        covered = []
+        for frame in range(30):  # the mask's reading of it wobbles about the limit
+            self.note(200, mask=self.covering(best - limit + (0.01 if frame % 2 else -0.01)))
+            covered.append(whole[0]["covered"])
+        self.assertTrue(covered[0])
+        self.assertEqual(sum(a != b for a, b in zip(covered, covered[1:])), 0)
+        self.assertTrue(self.completed())
+
+    def test_a_covered_face_is_uncovered_once_it_shows_within_half_the_limit_of_its_best(self):
+        whole = face_swapper._WHOLE[False]
+        self.note(50)
+        best, limit = whole[0]["shown"], face_swapper.COVER_MISSING
+        for share, covered in ((best - 0.75 * limit, False),    # a little less: not covered,
+                               (best - 1.25 * limit, True),     # clearly less: covered,
+                               (best - 0.75 * limit, True),     # and so it stays a little less,
+                               (best - 0.25 * limit, False),    # until within half the limit,
+                               (best - 0.75 * limit, False),    # from where it takes clearly less again
+                               (best - 1.25 * limit, True)):
+            self.note(200, mask=self.covering(share))
+            self.assertEqual(whole[0]["covered"], covered, share)
+            self.assertEqual(self.completed(), covered, share)
+        # That is how much it shows, not how far it has turned: covered, the
+        # head turns a little more than TURNED, and the face is not covered.
+        turned = self.nose_aside(0.125)
+        self.note(200, turned, mask=self.covering(best - 0.75 * limit, turned))
+        self.assertGreater(abs(whole[0]["asides"][0] - face_swapper._aside(whole[0]["layout"])), face_swapper.TURNED)
+        self.assertFalse(whole[0]["covered"])
+        self.assertFalse(self.completed(turned))
 
     def test_a_remembered_view_serves_the_face_turned_as_it_is_in_it(self):
         whole = face_swapper._WHOLE[False]

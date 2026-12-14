@@ -10,7 +10,7 @@ import platform
 import modules.globals
 import modules.processors.frame.core
 from insightface.utils import face_align
-from modules import imread_unicode, imwrite_unicode
+from modules import imread_unicode, imwrite_unicode, licence
 from modules.core import update_status
 from modules.face_analyser import get_one_face, get_many_faces, default_source_face, get_source_face
 from modules.typing import Face, Frame
@@ -1012,6 +1012,14 @@ def occlusion_alpha(frame: Frame, M: np.ndarray, size: int) -> Optional[np.ndarr
 # the face: a turned head, other light or a hand at the chin show less of the
 # middle with every key point in the open (a tester's uncovered face read 0.89
 # to 0.97 from frame to frame), and one key point can sit at the face's edge.
+# By how much it shows, a face counted covered stays so until it is within
+# half of this of its best again: something resting over a corner
+# of the mouth read about this much less, and the face switched between
+# completed and not up to 10 times a second. Only here: the same on TURNED
+# kept a head that turned under such a cover completed, put by the wrong view.
+# It costs: with key points noisy by 2.5 to 3%, a microphone over a corner of
+# the mouth on a head turned about 20 degrees is completed from the front view
+# for up to half a second at a time (14 to 18 frames, before: 2).
 COVER_MISSING = 0.08
 # How much less a view with every key point in the open may show and still
 # replace the remembered one (a fresher picture of about as much). What the
@@ -1053,6 +1061,19 @@ TURN_KEPT = 0.05
 # facing the camera and is past 50 degrees one frame later is taken for covered.
 ASIDE = 0.35
 GOING = 3
+# Key points are noisy (2 to 3% of the eye distance), and on a quick turn
+# (about 100 degrees a second) the last two readings with the eyes and the nose
+# in the open can stop just short of ASIDE and stay there while the head is
+# held aside: the face was then completed from the earlier view for as long as
+# it stayed turned (1 to 4 turns to 50 or 55 degrees in half a second in 40, on
+# the head model). So the head counts as on its way this much nearer ASIDE when
+# the frame looks like a turn: its far eye or its nose hidden and the near
+# corner of the mouth in the open (a hand over the nose and mouth hides that
+# corner too, and is completed as before). It costs a hand over the nose
+# alone, or over the far eye and the nose, of a face already turned 20 to 35
+# degrees, the nose guessed past ASIDE: more often drawn as before, not
+# completed (a hand over the far eye alone is not affected).
+ASIDE_TURNING = 0.08
 # A remembered view serves the face turned about as it is in it. With the nose
 # this much further to one side than there (about 12 degrees), a view with
 # every key point in the open replaces the remembered one at once, however
@@ -1153,11 +1174,14 @@ def _mask_noting(frame: Frame, M: np.ndarray, size: int, kps: np.ndarray, live: 
             if sure:
                 mine["asides"] = (aside, mine["asides"][0])
             there, before = mine["asides"]
-            far = abs(aside) >= ASIDE and max(abs(there), abs(there + GOING * (there - before))) >= ASIDE
+            far_eye, near_corner = (1, 3) if aside > 0 else (0, 4)
+            turning = min(open_[far_eye], open_[2]) < 1.0 and open_[near_corner] >= 1.0  # see ASIDE_TURNING
+            far = abs(aside) >= ASIDE and max(abs(there), abs(there + GOING * (there - before))) >= (
+                ASIDE - (ASIDE_TURNING if turning else 0.0))
             as_remembered = abs(there - _aside(mine["layout"])) <= TURNED  # see TURNED
             mine.update(at=now, eyes=kps[:2].mean(axis=0), wide=float(np.linalg.norm(kps[1] - kps[0])),
                         last=(M128, small), covered=(not in_the_open and as_remembered and not far
-                                                     and shown < mine["shown"] - COVER_MISSING))
+                                                     and shown < mine["shown"] - COVER_MISSING * (0.5 if mine.get("covered") else 1.0)))
             if not mine["covered"]:
                 # How the face is turned and sized in the frame (a in _uncover),
                 # from frames whose key points are all the face finder's own.
@@ -1441,6 +1465,9 @@ def _say_swap_failed(error: Exception) -> None:
 
 def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     """Optimized face swapping with better memory management and performance."""
+    # The trial: SLACK_S lets the frame a loop began be finished; past that the frame stays as it came.
+    if not licence.spend(licence.SLACK_S):
+        return temp_frame
     face_swapper = get_face_swapper()
     if face_swapper is None:
         update_status("Face swapper model not loaded or failed to load. Skipping swap.", NAME)
@@ -1652,6 +1679,8 @@ class AsyncLiveSwapper:
         Waits for a first result (FIRST_RESULT_WAIT_S at most); returns
         ``temp_frame`` unchanged if there is none after that.
         """
+        if not licence.spend(licence.SLACK_S):  # the trial, as in swap_face
+            return temp_frame
         # The model thread loads the model; until it has, frames pass through
         # rather than this call waiting for it.
         face_swapper = FACE_SWAPPER

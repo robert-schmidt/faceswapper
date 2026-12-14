@@ -27,9 +27,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+import licensed  # noqa
+import trial_state  # noqa: E402
 import modules.globals  # noqa: E402
 import modules.ui as ui  # noqa: E402
-from modules import cloud  # noqa: E402
+from modules import cloud, licence  # noqa: E402
 
 _HOME = os.getcwd()
 _FOLDER = None
@@ -247,6 +249,35 @@ class SessionTest(unittest.TestCase):
         reactor, said, _shown = self._run(XMAX, minutes=5 / 60,  # 5 seconds
                                           during=lambda r: setattr(r, "status", "disconnected"))
         self.assertIn("the limit set under More options", said[-1])
+
+    def test_the_trial_used_up_ends_the_session_before_anything_is_paid(self):
+        with trial_state.trial(0):
+            reactor, said, _shown = self._run(XMAX, frames=2)
+        self.assertNotIn(("connect",), reactor.calls)  # asked before connecting: Reactor is never paid
+        self.assertFalse([c for c in reactor.calls if c[0] == "push"])  # and no camera picture went up
+        self.assertEqual(said[-1], licence.OVER)  # no "That session": nothing was billed
+
+    def test_the_trial_running_out_during_the_session_ends_it_as_its_limit_does(self):
+        with trial_state.trial(0.5) as now:  # the first check passes; the clock then runs out under it
+            reactor, said, _shown = self._run(XMAX, frames=2, during=lambda r: now.__setitem__(0, now[0] + 5))
+        self.assertIn(("connect",), reactor.calls)
+        self.assertEqual(reactor.calls[-1], ("disconnect",))  # the paid session is ended
+        self.assertRegex(said[-1], "^" + licence.OVER + r" That session: ")
+
+    def test_its_first_check_waits_off_the_session_s_loop(self):
+        seen = []
+
+        def spend(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+                seen.append("on the loop")
+            except RuntimeError:
+                seen.append("off the loop")
+            return True
+
+        with patch.object(licence, "spend", spend):
+            self._run(XMAX, frames=1)
+        self.assertEqual(seen[0], "off the loop")  # a wait there would have stalled the session
 
     def test_the_cost_is_said_while_it_runs_and_in_the_right_figures(self):
         with patch.object(cloud, "SAY_COST_EVERY_S", 0.0):
@@ -499,7 +530,7 @@ class WindowTest(unittest.TestCase):
             opened.assert_called_once_with(0)
 
     def test_choosing_this_computer_ends_a_running_cloud_session(self):
-        # It would go on sending the camera and costing money under "free, private".
+        # It would go on sending the camera and costing money under "private, no charge per minute".
         modules.globals.cloud_model = XMAX
         main = self._window()
         running = Mock(isVisible=lambda: True, cloud_model=XMAX)

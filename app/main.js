@@ -23,7 +23,8 @@ const DRIVE = DEV && process.env.FACESWAPPER_APP_DRIVE;  // tests: a script that
 const PAGE = new Set(['index.html', 'app.css', 'app.js']);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript' };
 // modules/engine.py. Not 'save': where a file is written is only ever chosen in the save dialog (handlers.choose).
-const CLICKS = new Set(['set', 'photos', 'target', 'start', 'stop', 'key', 'forget', 'reset', 'random', 'swap']);
+// 'code' and 'retry' are the licence dialog's: the engine checks the code with the licence server and decides.
+const CLICKS = new Set(['set', 'photos', 'target', 'start', 'stop', 'key', 'forget', 'reset', 'random', 'swap', 'code', 'retry']);
 const SEEN = { 'live/stream': 'live.mjpg', 'live/photo/source': 'photo/source', 'live/photo/target': 'photo/target' };  // what the page may look at
 const PHOTOS = ['png', 'jpg', 'jpeg', 'webp', 'bmp'], VIDEOS = ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'];
 const PYTHON = '3.12';  // the version the packages are tested with (.github/workflows/tests.yml)
@@ -252,12 +253,32 @@ function shipCode() {
   fs.writeFileSync(stamp, want);
 }
 async function ask(what, body) {
-  if (!engine?.door) throw new Error('The engine is not running. Open Setup to start it.');
+  const mine = engine;
+  if (!mine?.door) throw new Error('The engine is not running. Open Setup to start it.');
   // a look at the state is answered at once or not at all; a click may take as long as the engine needs (a key is checked with Reactor)
-  const r = await fetch(`${engine.door}/${what}`, body ? { method: 'POST', body: JSON.stringify(body) } : { signal: AbortSignal.timeout(5000) });
+  const r = await fetch(`${mine.door}/${what}`, body ? { method: 'POST', body: JSON.stringify(body) } : { signal: AbortSignal.timeout(5000) });
   const said = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(said.error || `The engine answered ${r.status}.`);
+  // a click is answered with the state after it: newer than the last look, so it is the one kept (engineState)
+  if (what === 'call' && said?.licence && mine === engine) Object.assign(mine, { lastS: said, misses: 0 });
   return said;
+}
+// The engine's state for the page. One answer that fails or comes late (over 5 s) must not draw a window with no
+// engine in it: the locked dialog would go and the keyboard with it. The last good answer of this engine process (to
+// a look, or to a click: ask) is used in its place, for at most three failed asks in a row; a restarted engine is a
+// new object and starts with none.
+const MISSES_KEPT = 3;
+async function engineState() {
+  const mine = engine;
+  try {
+    const s = await ask('state');
+    if (mine === engine) Object.assign(mine, { lastS: s, misses: 0 });
+    return s;
+  } catch {
+    if (mine !== engine || !mine?.door || !mine.lastS) return null;
+    mine.misses = (mine.misses || 0) + 1;
+    return mine.misses <= MISSES_KEPT ? mine.lastS : null;
+  }
 }
 // Asked to stop, the engine lets the camera go and ends a paid cloud session first. Killed only if it does not answer.
 async function endEngine() {
@@ -309,7 +330,7 @@ const inLine = (fn) => (...a) => { const turn = line.then(() => fn(...a)); line 
 const handlers = {
   // everything the page draws: the app's own part here, the engine's under `s` (modules/engine.py, _look)
   async state() {
-    const s = engine?.door ? await ask('state').catch(() => null) : null;
+    const s = engine?.door ? await engineState() : null;
     const f = fixes();
     return {
       app: app.getVersion(), mac: MAC, win: WIN, about: ABOUT, update, working, data: data(),
@@ -397,6 +418,13 @@ const handlers = {
   async open(what) {
     if (what === 'data') return shell.openPath(data());
     if (what === 'camera') return shell.openExternal(MAC ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera' : 'ms-settings:privacy-webcam');
+    // "Get a code" and "Help": the two addresses in the engine's licence state (modules/licence.py, BUY and HELP), never
+    // one the page names, and only on these two sites
+    if (what === 'buy' || what === 'help') {
+      const url = (await ask('state').catch(() => engine?.lastS ?? null))?.licence?.[what];
+      if (typeof url === 'string' && url.length < 500 && /^https:\/\/(chronic\.ro|github\.com)\/[^\s\\]*$/.test(url)) await shell.openExternal(url);
+      return;
+    }
     const url = Object.hasOwn(ABOUT.links, what) ? ABOUT.links[what] : '';  // only the links the app ships with
     if (/^https:\/\//.test(url)) await shell.openExternal(url);
   },

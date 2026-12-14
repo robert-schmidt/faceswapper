@@ -29,9 +29,16 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Display libraries (Linux)
+      - name: Display libraries and ffmpeg (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 ffmpeg
+      # the tests of a video cut short by the trial run the real ffmpeg and ffprobe
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
       - name: Install
         run: pip install -r requirements.txt
       - name: Unit tests

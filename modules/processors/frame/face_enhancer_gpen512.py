@@ -7,7 +7,7 @@ import time
 
 import modules.globals
 import modules.processors.frame.core
-from modules import imread_unicode, imwrite_unicode
+from modules import imread_unicode, imwrite_unicode, licence
 from modules.core import update_status
 from modules.face_analyser import get_one_face
 from modules.typing import Frame, Face
@@ -135,6 +135,8 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
 
 
 def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:
+    if not licence.spend(licence.SLACK_S):  # the trial, as in face_swapper.swap_face: alone it is no free feature
+        return temp_frame
     if detected_faces:
         target_face = detected_faces[0]
     else:

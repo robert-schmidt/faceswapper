@@ -25,9 +25,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+import licensed  # noqa
 import modules.globals  # noqa: E402
 import modules.ui as ui  # noqa: E402
-from modules import cloud, engine, face_analyser  # noqa: E402
+from modules import cloud, engine, face_analyser, licence  # noqa: E402
 from modules.processors.frame import face_swapper  # noqa: E402
 
 _HOME = os.getcwd()
@@ -383,6 +384,35 @@ class EngineTest(unittest.TestCase):
             for do in ("start", "reset", "photos"):
                 code, answer = _call(do, paths=["face.png"])
                 self.assertEqual((code, answer["error"]), (400, "Wait until the file is saved."))
+
+    def test_the_app_reads_the_licence_in_the_state_also_before_the_window_exists(self):
+        with patch.object(engine, "_STATE", {"ready": False}):
+            state = _ask("state")[1]
+        self.assertEqual(state["licence"], licence.status())  # tests/licensed.py: "licensed"
+        self.assertEqual((state["licence"]["buy"], state["licence"]["help"]), (licence.BUY, licence.HELP))
+
+    def test_a_code_and_try_again_are_answered_at_once_while_busy_or_loading(self):
+        # The window's buttons are off while a file is swapped; the code is no button of it, and goes to
+        # licence.enter at once, never waiting for a click still being worked on or for the models to load.
+        ui._MAIN._set_busy(True)
+        self.addCleanup(ui._MAIN._set_busy, False)
+        with patch.object(licence, "enter") as enter, patch.object(licence, "retry") as retry:
+            code, state = _call("code", value="ABCDE-FGHIJ-KLMNP-QRSTV")
+            self.assertEqual((code, state["licence"]["state"]), (200, "licensed"))
+            enter.assert_called_once_with("ABCDE-FGHIJ-KLMNP-QRSTV")
+            self.assertEqual(_call("retry")[0], 200)
+            retry.assert_called_once_with()
+            with engine._ONE_AT_A_TIME:  # a click still on its way: the window's thread is taken
+                self.assertEqual(_call("code", value="2")[0], 200)
+            with patch.object(engine, "_CALLER", None):  # still loading: the window does not exist yet
+                self.assertEqual(_call("code", value="3")[0], 200)
+                self.assertEqual(_call("retry")[0], 200)
+                self.assertEqual(_call("reset")[0], 503)
+            self.assertEqual(enter.call_count, 3)
+            for value in (None, 7, ["ABCDE"], {"code": "ABCDE"}, "A" * 65):  # a string of at most 64 characters
+                code, said = _call("code", value=value)
+                self.assertEqual((code, said["error"]), (400, licence.REFUSED["unknown_code"]), value)
+            self.assertEqual(enter.call_count, 3)
 
     def test_quitting_lets_the_camera_go_and_saves(self):
         self.assertTrue(self._live()[1]["live"])

@@ -57,6 +57,9 @@ from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import modules.globals  # noqa: E402
+if os.path.exists(os.path.join(args.repo, "modules", "licence.py")):  # a version from before the trial has none
+    sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
+    import licensed  # noqa
 from modules.core import decode_execution_providers  # noqa: E402
 
 modules.globals.execution_providers = decode_execution_providers([args.provider])

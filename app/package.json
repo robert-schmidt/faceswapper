@@ -1,7 +1,7 @@
 {
   "name": "faceswapper-app",
   "productName": "faceswapper",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "faceswapper for the desktop: choose a face photo, pick your camera, start. A window onto the Python program in this repository.",
   "author": "Robert Schmidt",
   "license": "AGPL-3.0-only",
@@ -11,7 +11,8 @@
     "start": "electron .",
     "test": "node test/e2e.mjs",
     "wheel": "node build/wheel.mjs",
-    "dist": "node build/wheel.mjs && electron-builder --publish never"
+    "dist": "node build/release_guard.mjs && node build/wheel.mjs && electron-builder --publish never",
+    "check-release-guard": "node test/release_guard_check.mjs"
   },
   "devDependencies": {
     "electron": "44.5.1",
